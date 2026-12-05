@@ -1,0 +1,472 @@
+#define _DEFAULT_SOURCE   /* not _GNU_SOURCE: it binds sscanf/strtol to glibc 2.38 symbols the reader lacks */
+#include "calendar.h"
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+const char *const cal_weekday_names[7] = {
+    "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"};
+const char *const cal_month_names[13] = {
+    "", "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december"};
+static const char *const short_names[7] = {"su", "mo", "tu", "we", "th", "fr", "sa"};
+
+/* ---------------------------------------------------------------- dates */
+
+/* Howard Hinnant's days_from_civil / civil_from_days. */
+long cal_days_from_civil(int y, int m, int d) {
+    y -= m <= 2;
+    long era = (y >= 0 ? y : y - 399) / 400;
+    long yoe = y - era * 400;
+    long doy = (153L * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+CivilDate cal_civil_from_days(long z) {
+    z += 719468;
+    long era = (z >= 0 ? z : z - 146096) / 146097;
+    long doe = z - era * 146097;
+    long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    long y = yoe + era * 400;
+    long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    long mp = (5 * doy + 2) / 153;
+    long d = doy - (153 * mp + 2) / 5 + 1;
+    long m = mp + (mp < 10 ? 3 : -9);
+    CivilDate c = {(int)(y + (m <= 2)), (int)m, (int)d};
+    return c;
+}
+
+int cal_weekday(long days) {
+    long w = (days + 4) % 7;   /* 1970-01-01 was a Thursday */
+    return (int)(w < 0 ? w + 7 : w);
+}
+
+long cal_week_start(long day, int monday_first) {
+    int wd = cal_weekday(day);
+    return day - (monday_first ? (wd + 6) % 7 : wd);
+}
+
+int cal_days_in_month(int y, int m) {
+    static const int dim[13] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12) return 0;
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) return 29;
+    return dim[m];
+}
+
+long cal_today(void) {
+    time_t now = time(NULL);
+    struct tm tm;
+    if (!localtime_r(&now, &tm)) return (long)(now / 86400);
+    return cal_days_from_civil(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+}
+
+static void trim_lower(const char *in, char *out, size_t size) {
+    while (*in && isspace((unsigned char)*in)) in++;
+    size_t n = 0;
+    for (; *in && n + 1 < size; in++) out[n++] = (char)tolower((unsigned char)*in);
+    while (n && isspace((unsigned char)out[n - 1])) n--;
+    out[n] = 0;
+}
+
+/* A word that is at least 3 letters and starts a name in NAMES[first..first+count), such as
+ * "dec", "sept" or "december": its index, or -1. */
+static int match_name(const char *word, const char *const *names, int first, int count) {
+    size_t len = strlen(word);
+    if (len < 3) return -1;
+    for (int i = first; i < first + count; i++)
+        if (!strncmp(names[i], word, len)) return i;
+    return -1;
+}
+
+typedef struct { int number; long value; int width; char word[16]; } DateToken;
+
+/* Splits "dec 25th, 2026" into tokens; separators are space / - . , and an ordinal suffix
+ * (st, nd, rd, th) after a number is dropped. Returns the count, or -1. */
+static int date_tokens(const char *s, DateToken *tok, int max) {
+    int n = 0;
+    while (*s) {
+        if (strchr(" /-.,", *s)) { s++; continue; }
+        if (n == max) return -1;
+        DateToken *t = &tok[n++];
+        memset(t, 0, sizeof *t);
+        if (isdigit((unsigned char)*s)) {
+            t->number = 1;
+            while (isdigit((unsigned char)*s)) {
+                if (++t->width > 4) return -1;
+                t->value = t->value * 10 + (*s++ - '0');
+            }
+            if ((!strncmp(s, "st", 2) || !strncmp(s, "nd", 2) || !strncmp(s, "rd", 2) || !strncmp(s, "th", 2))
+                && (!s[2] || strchr(" /-.,", s[2])))
+                s += 2;
+        } else if (isalpha((unsigned char)*s)) {
+            size_t len = 0;
+            while (isalpha((unsigned char)*s)) {
+                if (len + 1 >= sizeof t->word) return -1;
+                t->word[len++] = *s++;
+            }
+        } else {
+            return -1;
+        }
+    }
+    return n;
+}
+
+int cal_parse_date(const char *text, long today, long *days) {
+    char s[64];
+    trim_lower(text, s, sizeof s);
+    DateToken tok[4];
+    int n = date_tokens(s, tok, 4);
+    if (n <= 0) return -1;
+
+    /* Words on their own: today, tomorrow, yesterday, a weekday, "next" and a weekday. */
+    if (!tok[0].number && (n == 1 || (n == 2 && !tok[1].number && !strcmp(tok[0].word, "next")))) {
+        const char *w = tok[n - 1].word;
+        if (n == 1 && !strcmp(w, "today")) { *days = today; return 0; }
+        if (n == 1 && !strcmp(w, "tomorrow")) { *days = today + 1; return 0; }
+        if (n == 1 && !strcmp(w, "yesterday")) { *days = today - 1; return 0; }
+        int wd = match_name(w, cal_weekday_names, 0, 7);
+        if (wd < 0) return -1;
+        /* "friday" is the coming friday (today if it is friday); "next friday" the one after. */
+        *days = today + (wd - cal_weekday(today) + 7) % 7 + (n == 2 ? 7 : 0);
+        return 0;
+    }
+
+    long y = -1, m = -1, d = -1;
+    int year_width = 4, month_at = -1;
+    for (int i = 0; i < n; i++)
+        if (!tok[i].number) {
+            if (month_at >= 0) return -1;
+            month_at = i;
+            if ((m = match_name(tok[i].word, cal_month_names, 1, 12)) < 0) return -1;
+        }
+    if (month_at >= 0) {
+        /* december 25 [2026]  or  25 december [2026] */
+        if (n < 2 || n > 3 || month_at > 1) return -1;
+        int day_at = month_at == 0 ? 1 : 0;
+        if (!tok[day_at].number || tok[day_at].width > 2) return -1;
+        d = tok[day_at].value;
+        if (n == 3) {
+            if (!tok[2].number || (tok[2].width != 2 && tok[2].width != 4)) return -1;
+            y = tok[2].value;
+            year_width = tok[2].width;
+        }
+    } else if (n >= 2 && n <= 3 && tok[0].width == 4) {
+        if (n != 3) return -1;                       /* 2026-12-25 */
+        y = tok[0].value; m = tok[1].value; d = tok[2].value;
+    } else if (n >= 2 && n <= 3) {                   /* 12/25 or 12/25/2026 */
+        if (tok[0].width > 2 || tok[1].width > 2) return -1;
+        m = tok[0].value; d = tok[1].value;
+        if (n == 3) {
+            if (tok[2].width != 2 && tok[2].width != 4) return -1;
+            y = tok[2].value;
+            year_width = tok[2].width;
+        }
+    } else {
+        return -1;
+    }
+    if (y >= 0 && year_width == 2) y += 2000;
+    int roll = y < 0;
+    if (roll) y = cal_civil_from_days(today).year;
+    if (y < 1900 || y > 2200 || m < 1 || m > 12 || d < 1 || d > cal_days_in_month((int)y, (int)m))
+        return -1;
+    long result = cal_days_from_civil((int)y, (int)m, (int)d);
+    /* Without a year, a date already past this year means next year (1/5 typed in December). */
+    if (roll && result < today && d <= cal_days_in_month((int)y + 1, (int)m))
+        result = cal_days_from_civil((int)y + 1, (int)m, (int)d);
+    *days = result;
+    return 0;
+}
+
+int cal_parse_time(const char *text, int *minutes) {
+    char s[64];
+    trim_lower(text, s, sizeof s);
+    if (!*s) return 1;
+    if (!strcmp(s, "noon")) { *minutes = 720; return 0; }
+    if (!strcmp(s, "midnight")) { *minutes = 0; return 0; }
+
+    const char *p = s;
+    char digits[5];
+    int nd = 0, hour, minute = 0;
+    while (isdigit((unsigned char)*p) && nd < 4) digits[nd++] = *p++;
+    if (!nd || isdigit((unsigned char)*p)) return -1;
+    digits[nd] = 0;
+    if ((*p == ':' || *p == '.') && nd <= 2 && isdigit((unsigned char)p[1])) {
+        hour = atoi(digits);
+        p++;
+        if (!isdigit((unsigned char)p[0]) || !isdigit((unsigned char)p[1]) || isdigit((unsigned char)p[2]))
+            return -1;
+        minute = (p[0] - '0') * 10 + (p[1] - '0');
+        p += 2;
+    } else if (nd <= 2) {
+        hour = atoi(digits);
+    } else {
+        minute = atoi(digits + nd - 2);
+        digits[nd - 2] = 0;
+        hour = atoi(digits);
+    }
+    while (*p == ' ') p++;
+    int suffix = 0;   /* 1 am, 2 pm */
+    if (*p == 'a' || *p == 'p') {
+        suffix = *p == 'a' ? 1 : 2;
+        p++;
+        if (*p == '.') p++;
+        if (*p == 'm') p++;
+        if (*p == '.') p++;
+    }
+    while (*p == ' ') p++;
+    if (*p || minute > 59) return -1;
+    if (suffix) {
+        if (hour < 1 || hour > 12) return -1;
+        hour %= 12;
+        if (suffix == 2) hour += 12;
+    } else if (hour > 23) {
+        return -1;
+    }
+    *minutes = hour * 60 + minute;
+    return 0;
+}
+
+void cal_format_time(int minutes, int clock24, char *out, size_t size) {
+    if (minutes == ALL_DAY) { snprintf(out, size, "all day"); return; }
+    int h = minutes / 60, m = minutes % 60;
+    if (clock24) snprintf(out, size, "%02d:%02d", h, m);
+    else snprintf(out, size, "%d:%02d %s", h % 12 ? h % 12 : 12, m, h < 12 ? "am" : "pm");
+}
+
+void cal_format_date_short(long day, char *out, size_t size) {
+    CivilDate c = cal_civil_from_days(day);
+    snprintf(out, size, "%02d/%02d/%04d", c.month, c.day, c.year);
+}
+
+void cal_format_date_long(long day, char *out, size_t size) {
+    CivilDate c = cal_civil_from_days(day);
+    snprintf(out, size, "%s %s %d %d", cal_weekday_names[cal_weekday(day)],
+             cal_month_names[c.month], c.day, c.year);
+}
+
+/* ---------------------------------------------------------------- appointments */
+
+void cal_init(Calendar *cal) { memset(cal, 0, sizeof *cal); cal->next_id = 1; }
+
+void cal_free(Calendar *cal) { free(cal->items); cal_init(cal); }
+
+static void copy_clean(char *dst, size_t size, const char *src) {
+    size_t n = 0;
+    if (src)
+        for (; *src && n + 1 < size; src++) {
+            unsigned char c = (unsigned char)*src;
+            dst[n++] = (c < 32 || c == 127) ? ' ' : (char)c;   /* no tabs or line breaks on disk */
+        }
+    /* After truncation, don't leave half a UTF-8 sequence at the end. */
+    if (src && *src && n) {
+        size_t lead = n;
+        while (lead && ((unsigned char)dst[lead - 1] & 0xC0) == 0x80) lead--;
+        if (lead) {
+            unsigned char c = (unsigned char)dst[lead - 1];
+            size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+            if (n - (lead - 1) < need) n = lead - 1;
+        }
+    }
+    while (n && dst[n - 1] == ' ') n--;
+    size_t start = 0;
+    while (start < n && dst[start] == ' ') start++;
+    memmove(dst, dst + start, n - start);
+    dst[n - start] = 0;
+}
+
+static int compare(const void *a, const void *b) {
+    const Appointment *x = a, *y = b;
+    if (x->day != y->day) return x->day < y->day ? -1 : 1;
+    if (x->minute != y->minute) return x->minute < y->minute ? -1 : 1;
+    return x->id < y->id ? -1 : x->id > y->id;
+}
+
+static void sort(Calendar *cal) {
+    if (cal->count > 1) qsort(cal->items, cal->count, sizeof *cal->items, compare);
+}
+
+static Appointment *append(Calendar *cal) {
+    if (cal->count == cal->capacity) {
+        size_t cap = cal->capacity ? cal->capacity * 2 : 32;
+        Appointment *grown = realloc(cal->items, cap * sizeof *grown);
+        if (!grown) return NULL;
+        cal->items = grown;
+        cal->capacity = cap;
+    }
+    Appointment *a = &cal->items[cal->count++];
+    memset(a, 0, sizeof *a);
+    a->id = cal->next_id++;
+    return a;
+}
+
+uint32_t cal_add(Calendar *cal, long day, int minute, const char *title, const char *note) {
+    Appointment *a = append(cal);
+    if (!a) return 0;
+    a->day = day;
+    a->minute = minute;
+    copy_clean(a->title, sizeof a->title, title);
+    copy_clean(a->note, sizeof a->note, note);
+    uint32_t id = a->id;
+    sort(cal);
+    return id;
+}
+
+Appointment *cal_find(Calendar *cal, uint32_t id) {
+    for (size_t i = 0; i < cal->count; i++)
+        if (cal->items[i].id == id) return &cal->items[i];
+    return NULL;
+}
+
+int cal_update(Calendar *cal, uint32_t id, long day, int minute, const char *title, const char *note) {
+    Appointment *a = cal_find(cal, id);
+    if (!a) return -1;
+    a->day = day;
+    a->minute = minute;
+    copy_clean(a->title, sizeof a->title, title);
+    copy_clean(a->note, sizeof a->note, note);
+    sort(cal);
+    return 0;
+}
+
+int cal_remove(Calendar *cal, uint32_t id) {
+    Appointment *a = cal_find(cal, id);
+    if (!a) return -1;
+    size_t i = (size_t)(a - cal->items);
+    memmove(a, a + 1, (cal->count - i - 1) * sizeof *a);
+    cal->count--;
+    return 0;
+}
+
+size_t cal_count_on(const Calendar *cal, long day) {
+    size_t n = 0;
+    for (size_t i = 0; i < cal->count; i++) n += cal->items[i].day == day;
+    return n;
+}
+
+size_t cal_list_day(Calendar *cal, long day, Appointment **out, size_t max) {
+    size_t n = 0;
+    for (size_t i = 0; i < cal->count; i++)
+        if (cal->items[i].day == day) {
+            if (n < max) out[n] = &cal->items[i];
+            n++;
+        }
+    return n;
+}
+
+/* File format, one appointment per line, UTF-8, tab separated:
+ *   2026-12-05<TAB>09:30<TAB>title<TAB>note      ("-" instead of a time for all day) */
+int cal_load(Calendar *cal, const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return errno == ENOENT ? 0 : -1;
+    char line[TITLE_MAX + NOTE_MAX + 64];
+    while (fgets(line, sizeof line, f)) {
+        size_t len = strlen(line);
+        if (len && line[len - 1] != '\n' && !feof(f)) {     /* overlong line: skip the rest */
+            int c;
+            while ((c = fgetc(f)) != EOF && c != '\n') {}
+        }
+        line[strcspn(line, "\r\n")] = 0;
+        char *field[4] = {line, NULL, NULL, NULL};
+        for (int i = 1; i < 4; i++) {
+            char *tab = field[i - 1] ? strchr(field[i - 1], '\t') : NULL;
+            if (!tab) break;
+            *tab = 0;
+            field[i] = tab + 1;
+        }
+        if (!field[2]) continue;
+        int y, m, d, hh, mm, minute;
+        char extra;
+        if (sscanf(field[0], "%4d-%2d-%2d%c", &y, &m, &d, &extra) != 3) continue;
+        if (m < 1 || m > 12 || d < 1 || d > cal_days_in_month(y, m)) continue;
+        if (!strcmp(field[1], "-")) minute = ALL_DAY;
+        else if (sscanf(field[1], "%2d:%2d%c", &hh, &mm, &extra) == 2 && hh >= 0 && hh < 24 && mm >= 0 && mm < 60)
+            minute = hh * 60 + mm;
+        else continue;
+        Appointment *a = append(cal);
+        if (!a) { fclose(f); return -1; }
+        a->day = cal_days_from_civil(y, m, d);
+        a->minute = minute;
+        copy_clean(a->title, sizeof a->title, field[2]);
+        copy_clean(a->note, sizeof a->note, field[3]);
+    }
+    int failed = ferror(f);
+    fclose(f);
+    sort(cal);
+    return failed ? -1 : 0;
+}
+
+int cal_save(const Calendar *cal, const char *path) {
+    char tmp[4096];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) return -1;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return -1; }
+    for (size_t i = 0; i < cal->count; i++) {
+        const Appointment *a = &cal->items[i];
+        CivilDate c = cal_civil_from_days(a->day);
+        char when[16];
+        if (a->minute == ALL_DAY) strcpy(when, "-");
+        else snprintf(when, sizeof when, "%02d:%02d", a->minute / 60, a->minute % 60);
+        fprintf(f, "%04d-%02d-%02d\t%s\t%s\t%s\n", c.year, c.month, c.day, when, a->title, a->note);
+    }
+    int failed = fflush(f) != 0 || fsync(fd) != 0;
+    failed |= fclose(f) != 0;
+    if (failed || rename(tmp, path) != 0) { unlink(tmp); return -1; }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- week line */
+
+void cal_week_line(const Calendar *cal, long week_start, long today, int show_names,
+                   char text[WEEK_CELLS + 1], uint8_t dots[WEEK_CELLS]) {
+    memset(text, ' ', WEEK_CELLS);
+    text[WEEK_CELLS] = 0;
+    memset(dots, 0, WEEK_CELLS);
+    for (int i = 0; i < 7; i++) {
+        long day = week_start + i;
+        char slot[3];
+        if (show_names) memcpy(slot, short_names[cal_weekday(day)], 2);
+        else snprintf(slot, sizeof slot, "%2d", cal_civil_from_days(day).day);
+        text[3 * i] = slot[0];
+        text[3 * i + 1] = slot[1];
+        uint8_t mark = (cal_count_on(cal, day) ? 0x40 : 0) | (day == today ? 0x80 : 0);
+        dots[3 * i] |= mark;
+        dots[3 * i + 1] |= mark;
+    }
+}
+
+int cal_route_to_day(unsigned cell) {
+    return cell < WEEK_CELLS ? (int)(cell / 3) : -1;
+}
+
+void cal_week_speech(const Calendar *cal, long week_start, long today, char *out, size_t size) {
+    CivilDate a = cal_civil_from_days(week_start), b = cal_civil_from_days(week_start + 6);
+    size_t n = 0;
+#define ADD(...) do { if (n < size) { int w = snprintf(out + n, size - n, __VA_ARGS__); if (w > 0) n += (size_t)w; } } while (0)
+    if (a.month == b.month)
+        ADD("%s %d to %d %d.", cal_month_names[a.month], a.day, b.day, b.year);
+    else if (a.year == b.year)
+        ADD("%s %d to %s %d %d.", cal_month_names[a.month], a.day, cal_month_names[b.month], b.day, b.year);
+    else
+        ADD("%s %d %d to %s %d %d.", cal_month_names[a.month], a.day, a.year,
+            cal_month_names[b.month], b.day, b.year);
+    if (today >= week_start && today < week_start + 7)
+        ADD(" Today is %s.", cal_weekday_names[cal_weekday(today)]);
+    int any = 0;
+    for (int i = 0; i < 7; i++) {
+        size_t count = cal_count_on(cal, week_start + i);
+        if (!count) continue;
+        ADD("%s %s %zu", any ? "," : " Appointments:", cal_weekday_names[cal_weekday(week_start + i)], count);
+        any = 1;
+    }
+    ADD("%s", any ? "." : " No appointments.");
+    if (size && out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');   /* the month starts the sentence */
+#undef ADD
+}

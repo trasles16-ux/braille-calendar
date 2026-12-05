@@ -1,0 +1,575 @@
+/* Braille Calendar: a week on one 20-cell line, routing keys open a day.
+ *
+ * Screens
+ *   0        root surface: the week line, drawn by the app
+ *   10       list: the open day's appointments and "new appointment"
+ *   20 / 21  form: new or edit appointment (alternating ids, so a re-shown form never reuses
+ *            the id of one whose answer is still being read)
+ *   30       choice: what to do with an appointment
+ *   31       question: confirm delete
+ *   40       message: an error or the week summary
+ *   41       document: an appointment's details
+ *   50       document: help
+ *   60       value: go to a date
+ */
+#define _DEFAULT_SOURCE   /* not _GNU_SOURCE: it binds sscanf/strtol to glibc 2.38 symbols the reader lacks */
+#include "app.h"
+#include "calendar.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define APP_NAME "braille calendar"
+#define SERVICE "com.humanware.app.braille_calendar"
+#define DEFAULT_DIR "/opt/var/lib/braille-calendar"
+#define LOCK_PATH "/tmp/braille-calendar.lock"
+#define LOG_PATH "/tmp/braille-calendar.log"
+
+enum { SCREEN_DAY = 10, SCREEN_FORM_A = 20, SCREEN_FORM_B = 21, SCREEN_APPT_MENU = 30,
+       SCREEN_CONFIRM_DELETE = 31, SCREEN_MESSAGE = 40, SCREEN_DETAILS = 41, SCREEN_HELP = 50,
+       SCREEN_GOTO = 60 };
+enum { ROW_HEADER = 1, ROW_NEW = 2, ROW_APPT = 1000 };
+enum { FIELD_TITLE = 1, FIELD_TIME = 2, FIELD_DATE = 3, FIELD_NOTE = 4 };
+enum { MENU_EDIT = 1, MENU_DELETE = 2, MENU_DETAILS = 3 };
+enum { FEEDBACK_ERROR = 6, FEEDBACK_INVALID = 8 };
+#define FIELD_BUFFER 2048
+
+static volatile sig_atomic_t stopping;
+static BreadApp *app;
+static int cells;
+static Calendar cal;
+static char cal_path[PATH_MAX], settings_path[PATH_MAX];
+
+static struct { int monday_first, clock24, show_names; } settings;
+
+static long today, week_start;
+static int day_open;            /* SCREEN_DAY is on the stack */
+static long open_day;           /* the day it shows */
+static char **day_labels;       /* its row labels, kept until the next refresh */
+static size_t day_label_count;
+static uint32_t menu_appt;      /* the appointment the menu, delete question or details are about */
+static uint32_t editing_id;     /* 0: the form makes a new appointment */
+static uint32_t form_screen;    /* the form now open, or 0 */
+
+typedef struct { char title[FIELD_BUFFER], time[FIELD_BUFFER], date[FIELD_BUFFER], note[FIELD_BUFFER]; } FormValues;
+
+static const char help_text[] =
+    /* Keys to type (t, n, g...) stay lowercase; the sentences after them start with a capital. */
+    "Braille calendar help.\n\n"
+    "Week view. The display shows 7 days, sunday first unless you change it. Each day is 2 cells "
+    "followed by a blank cell. Dot 8 under a day marks today. Dot 7 under a day means it has "
+    "appointments.\n\n"
+    "Press the routing key over a day to open it.\n"
+    "Pan left, or previous: The week before. Pan right, or next: The week after.\n"
+    "Enter, or dot 8: Open today.\n"
+    "t: Back to this week.\n"
+    "n: New appointment.\n"
+    "g: Go to a date.\n"
+    "s: Summary of the week.\n"
+    "d: Switch between dates and weekday names (su mo tu we th fr sa).\n"
+    "m: Start weeks on monday or on sunday.\n"
+    "c: Switch between 12 and 24 hour times.\n"
+    "h: This help.\n"
+    "Exit: Back to the main menu. The calendar keeps your place.\n\n"
+    "Day view. A list of the day's appointments in time order, then new appointment. Press enter "
+    "on new appointment to add one. Press enter or the menu key on an appointment to edit it, "
+    "delete it or read its details. Exit returns to the week.\n\n"
+    "Typing. Times, dates and everything else are typed in your own braille, contracted or not. "
+    "Only the week line is in computer braille, so that 7 days fit.\n"
+    "Times: 9:30 am, 930p, 2pm, 14:30, noon. Leave the time blank for an all day appointment.\n"
+    "Dates: today, tomorrow, friday, next friday, december 25, dec 25 2026, 25 december, or "
+    "month/day/year such as 12/25/2026. Without a year, a date that has passed means next year.\n";
+
+/* ---------------------------------------------------------------- storage */
+
+static int make_dirs(const char *path) {
+    char buf[PATH_MAX];
+    if (snprintf(buf, sizeof buf, "%s", path) >= (int)sizeof buf) return -1;
+    for (char *p = buf + 1; *p; p++)
+        if (*p == '/') {
+            *p = 0;
+            if (mkdir(buf, 0755) && errno != EEXIST) return -1;
+            *p = '/';
+        }
+    return mkdir(buf, 0700) && errno != EEXIST ? -1 : 0;
+}
+
+static void load_settings(void) {
+    FILE *f = fopen(settings_path, "r");
+    if (!f) return;
+    char line[128];
+    int value;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "monday_first=%d", &value) == 1) settings.monday_first = !!value;
+        else if (sscanf(line, "clock24=%d", &value) == 1) settings.clock24 = !!value;
+        else if (sscanf(line, "show_names=%d", &value) == 1) settings.show_names = !!value;
+    }
+    fclose(f);
+}
+
+static void save_settings(void) {
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", settings_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "monday_first=%d\nclock24=%d\nshow_names=%d\n",
+            settings.monday_first, settings.clock24, settings.show_names);
+    if (fclose(f) == 0) rename(tmp, settings_path);
+    else unlink(tmp);
+}
+
+static int save_calendar(void) {
+    if (cal_save(&cal, cal_path) == 0) return 0;
+    fprintf(stderr, "braille calendar: saving %s failed: %s\n", cal_path, strerror(errno));
+    bread_app_message(app, SCREEN_MESSAGE, "Could not save the calendar.", 0, FEEDBACK_ERROR);
+    return -1;
+}
+
+/* ---------------------------------------------------------------- day view */
+
+static void free_day_labels(void) {
+    for (size_t i = 0; i < day_label_count; i++) free(day_labels[i]);
+    free(day_labels);
+    day_labels = NULL;
+    day_label_count = 0;
+}
+
+/* A capital at the start of a line ("all day" -> "All day"). The week line stays lowercase:
+ * in computer braille a capital adds dot 7, which is the "has appointments" mark. */
+static void cap_first(char *s) {
+    if (s && *s >= 'a' && *s <= 'z') *s = (char)(*s - 'a' + 'A');
+}
+
+static char *label_dup(const char *fmt, const char *a, const char *b) {
+    size_t need = strlen(fmt) + strlen(a) + strlen(b) + 1;
+    char *s = malloc(need);
+    if (s) snprintf(s, need, fmt, a, b);
+    return s;
+}
+
+/* Rebuilds the day list. FOCUS_ID, when not 0, puts the cursor on that appointment. */
+static void refresh_day(uint32_t focus_id) {
+    if (!day_open) return;
+    size_t total = cal_list_day(&cal, open_day, NULL, 0);
+    Appointment **list = calloc(total ? total : 1, sizeof *list);
+    BrtRow *rows = calloc(total + 2, sizeof *rows);
+    char **labels = calloc(total + 2, sizeof *labels);
+    if (!list || !rows || !labels) { free(list); free(rows); free(labels); return; }
+    cal_list_day(&cal, open_day, list, total);
+
+    char date[64], header[128];
+    cal_format_date_long(open_day, date, sizeof date);
+    snprintf(header, sizeof header, "%s%s, %zu appointment%s", open_day == today ? "today, " : "",
+             date, total, total == 1 ? "" : "s");
+    cap_first(header);
+    size_t n = 0, focus_index = 0;
+    labels[n] = label_dup("%s%s", header, "");
+    rows[n].id = ROW_HEADER;
+    rows[n].label = labels[n] ? labels[n] : "";
+    n++;
+    for (size_t i = 0; i < total; i++) {
+        char when[32];
+        cal_format_time(list[i]->minute, settings.clock24, when, sizeof when);
+        labels[n] = label_dup("%s %s", when, list[i]->title[0] ? list[i]->title : "untitled");
+        cap_first(labels[n]);
+        rows[n].id = ROW_APPT + list[i]->id;
+        rows[n].label = labels[n] ? labels[n] : "";
+        if (list[i]->id == focus_id) focus_index = n;
+        n++;
+    }
+    labels[n] = NULL;
+    rows[n].id = ROW_NEW;
+    rows[n].label = "New appointment";
+    n++;
+
+    if (bread_app_rows(app, SCREEN_DAY, rows, n) < 0)
+        fprintf(stderr, "braille calendar: rows: %s\n", bread_app_error());
+    else if (focus_id && focus_index)
+        bread_app_cursor(app, SCREEN_DAY, focus_index);
+    free_day_labels();
+    day_labels = labels;
+    day_label_count = n;
+    free(list);
+    free(rows);
+}
+
+static void open_day_view(long day) {
+    if (day_open) bread_app_pop(app, SCREEN_DAY);
+    if (bread_app_push(app, SCREEN_DAY, 0) < 0) {
+        fprintf(stderr, "braille calendar: push day: %s\n", bread_app_error());
+        return;
+    }
+    day_open = 1;
+    open_day = day;
+    week_start = cal_week_start(day, settings.monday_first);
+    refresh_day(0);
+}
+
+/* ---------------------------------------------------------------- appointment form */
+
+/* "december 5 2026": reads naturally in contracted braille, and cal_parse_date reads it back. */
+static void form_date(long day, char *out, size_t size) {
+    CivilDate c = cal_civil_from_days(day);
+    snprintf(out, size, "%s %d %d", cal_month_names[c.month], c.day, c.year);
+}
+
+static void open_form(uint32_t id, const FormValues *values) {
+    form_screen = form_screen == SCREEN_FORM_A ? SCREEN_FORM_B : SCREEN_FORM_A;
+    editing_id = id;
+    if (bread_app_form(app, form_screen, id ? "Edit appointment" : "New appointment",
+                       BREAD_TEXT_SAVE, BREAD_TEXT_CANCEL) < 0) {
+        fprintf(stderr, "braille calendar: form: %s\n", bread_app_error());
+        form_screen = 0;
+        return;
+    }
+    bread_app_add_text(app, form_screen, FIELD_TITLE, "Title", values->title, 0);
+    /* No forced grade: the fields use the reader's own braille settings (UEB grade 2 or
+     * whatever is chosen), and the firmware hands back plain text for the parsers. */
+    bread_app_add_text(app, form_screen, FIELD_TIME, "Time, such as 9:30 am, blank for all day",
+                       values->time, 0);
+    bread_app_add_text(app, form_screen, FIELD_DATE, "Date, such as december 25 or tomorrow",
+                       values->date, 0);
+    bread_app_add_text(app, form_screen, FIELD_NOTE, "Note", values->note, 0);
+}
+
+static void open_new_form(long day) {
+    static FormValues v;
+    memset(&v, 0, sizeof v);
+    form_date(day, v.date, sizeof v.date);
+    open_form(0, &v);
+}
+
+static void open_edit_form(uint32_t id) {
+    Appointment *a = cal_find(&cal, id);
+    if (!a) return;
+    static FormValues v;
+    memset(&v, 0, sizeof v);
+    snprintf(v.title, sizeof v.title, "%s", a->title);
+    if (a->minute != ALL_DAY) cal_format_time(a->minute, settings.clock24, v.time, sizeof v.time);
+    form_date(a->day, v.date, sizeof v.date);
+    snprintf(v.note, sizeof v.note, "%s", a->note);
+    open_form(id, &v);
+}
+
+static void read_field(uint32_t screen, uint32_t field, char *out) {
+    if (bread_app_text_value(app, screen, field, out, FIELD_BUFFER) < 0) out[0] = 0;
+}
+
+static void form_answered(uint32_t screen) {
+    static FormValues v;
+    read_field(screen, FIELD_TITLE, v.title);
+    read_field(screen, FIELD_TIME, v.time);
+    read_field(screen, FIELD_DATE, v.date);
+    read_field(screen, FIELD_NOTE, v.note);
+    form_screen = 0;
+
+    int minute;
+    long day;
+    const char *problem = NULL;
+    const char *t = v.title;
+    while (*t == ' ') t++;
+    if (!*t) problem = "The title is empty.";
+    else if (cal_parse_time(v.time, &minute) < 0) problem = "Time not understood. Try 9:30 am, 2pm or 14:30.";
+    else if (cal_parse_date(v.date, today, &day) < 0)
+        problem = "Date not understood. Try december 25, tomorrow, friday or 12/25/2026.";
+    if (problem) {
+        /* Show the form again as the user left it, with the message over it. */
+        open_form(editing_id, &v);
+        bread_app_message(app, SCREEN_MESSAGE, problem, 0, FEEDBACK_ERROR);
+        return;
+    }
+    if (cal_parse_time(v.time, &minute) == 1) minute = ALL_DAY;
+
+    uint32_t id = editing_id;
+    if (id) {
+        if (cal_update(&cal, id, day, minute, v.title, v.note) < 0) return;
+    } else if (!(id = cal_add(&cal, day, minute, v.title, v.note))) {
+        bread_app_message(app, SCREEN_MESSAGE, "Out of memory.", 0, FEEDBACK_ERROR);
+        return;
+    }
+    if (save_calendar() < 0) return;
+    refresh_day(id);
+    if (day_open && day == open_day) {
+        bread_app_toast(app, "Saved", 0, 0);
+    } else {
+        char date[64], text[96];
+        cal_format_date_long(day, date, sizeof date);
+        snprintf(text, sizeof text, "Saved on %s", date);
+        bread_app_toast(app, text, 0, 0);
+    }
+}
+
+/* ---------------------------------------------------------------- appointment menu */
+
+static void open_appt_menu(uint32_t id) {
+    if (!cal_find(&cal, id)) return;
+    menu_appt = id;
+    static const BrtRow rows[] = {{MENU_EDIT, "Edit"}, {MENU_DELETE, "Delete"}, {MENU_DETAILS, "Details"}};
+    bread_app_ask_choice(app, SCREEN_APPT_MENU, rows, 3, 0);
+}
+
+static void show_details(uint32_t id) {
+    Appointment *a = cal_find(&cal, id);
+    if (!a) return;
+    char date[64], when[32], text[TITLE_MAX + NOTE_MAX + 160];
+    cal_format_date_long(a->day, date, sizeof date);
+    cal_format_time(a->minute, settings.clock24, when, sizeof when);
+    cap_first(date);
+    cap_first(when);
+    snprintf(text, sizeof text, "%s\n%s\n%s\n%s%s", a->title[0] ? a->title : "Untitled", date, when,
+             a->note[0] ? "Note: " : "No note", a->note);
+    bread_app_document(app, SCREEN_DETAILS, text);
+}
+
+static void appt_menu_answered(uint32_t choice) {
+    Appointment *a = cal_find(&cal, menu_appt);
+    if (!a) return;
+    if (choice == MENU_EDIT) {
+        open_edit_form(menu_appt);
+    } else if (choice == MENU_DELETE) {
+        char question[TITLE_MAX + 16];
+        snprintf(question, sizeof question, "Delete %s?", a->title[0] ? a->title : "untitled");
+        bread_app_ask(app, SCREEN_CONFIRM_DELETE, question, BREAD_TEXT_DELETE, BREAD_TEXT_CANCEL, 0);
+    } else if (choice == MENU_DETAILS) {
+        show_details(menu_appt);
+    }
+}
+
+/* ---------------------------------------------------------------- week view */
+
+static void toast(const char *text) { bread_app_toast(app, text, 0, 0); }
+
+static void show_week_summary(void) {
+    char text[512];
+    cal_week_speech(&cal, week_start, today, text, sizeof text);
+    bread_app_message(app, SCREEN_MESSAGE, text, 0, 0);
+}
+
+static void go_to_this_week(void) { week_start = cal_week_start(today, settings.monday_first); }
+
+static void goto_answered(void) {
+    char text[FIELD_BUFFER];
+    long day;
+    if (bread_app_value_text(app, SCREEN_GOTO, text, sizeof text) < 0) return;
+    if (cal_parse_date(text, today, &day) < 0) {
+        bread_app_message(app, SCREEN_MESSAGE, "Date not understood. Try december 25, tomorrow, friday or 12/25/2026.",
+                          0, FEEDBACK_ERROR);
+        return;
+    }
+    open_day_view(day);
+}
+
+static void handle_week_input(const BrtInput *in) {
+    switch (in->kind) {
+    case BRT_INPUT_ROUTE: {
+        int d = cal_route_to_day(in->value);
+        if (d < 0) bread_app_feedback(app, FEEDBACK_INVALID);
+        else open_day_view(week_start + d);
+        break;
+    }
+    case BRT_INPUT_COMMAND:
+        switch (in->command) {
+        case BRT_COMMAND_BACK: bread_app_home(app); break;
+        case BRT_COMMAND_PREVIOUS: case BRT_COMMAND_PAN_LEFT: week_start -= 7; break;
+        case BRT_COMMAND_NEXT: case BRT_COMMAND_PAN_RIGHT: week_start += 7; break;
+        case BRT_COMMAND_FIRST: case BRT_COMMAND_LAST: go_to_this_week(); break;
+        case BRT_COMMAND_SELECT: open_day_view(today); break;
+        default: break;
+        }
+        break;
+    case BRT_INPUT_TEXT: {
+        uint32_t c = in->value;
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        switch (c) {
+        case 't': go_to_this_week(); break;
+        case 'n': open_new_form(today >= week_start && today < week_start + 7 ? today : week_start); break;
+        case 'g':
+            bread_app_value(app, SCREEN_GOTO, "Go to date, such as december 25 or friday", "",
+                            BREAD_TEXT_OK, BREAD_TEXT_CANCEL, 0);
+            break;
+        case 's': show_week_summary(); break;
+        case 'd':
+            settings.show_names = !settings.show_names;
+            save_settings();
+            toast(settings.show_names ? "Weekday names" : "Dates");
+            break;
+        case 'm': {
+            long anchor = today >= week_start && today < week_start + 7 ? today : week_start + 3;
+            settings.monday_first = !settings.monday_first;
+            week_start = cal_week_start(anchor, settings.monday_first);
+            save_settings();
+            toast(settings.monday_first ? "Weeks start on monday" : "Weeks start on sunday");
+            break;
+        }
+        case 'c':
+            settings.clock24 = !settings.clock24;
+            save_settings();
+            toast(settings.clock24 ? "24 hour times" : "12 hour times");
+            break;
+        case 'h': case '?': bread_app_document(app, SCREEN_HELP, help_text); break;
+        case ' ': break;
+        default: bread_app_feedback(app, FEEDBACK_INVALID); break;
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+static void draw_week(void) {
+    BrtState state;
+    if (bread_app_state(app, &state) || !state.focused || !state.surface_current || state.current != 0)
+        return;
+    char line[WEEK_CELLS + 1], text[64], speech[512];
+    uint8_t dots[64] = {0};
+    cal_week_line(&cal, week_start, today, settings.show_names, line, dots);
+    if (cells >= 40) {
+        /* A 40-cell display has room for the month and year after the week. */
+        CivilDate mid = cal_civil_from_days(week_start + 3);
+        snprintf(text, sizeof text, "%s  %.3s %d", line, cal_month_names[mid.month], mid.year);
+    } else {
+        snprintf(text, sizeof text, "%s", line);
+    }
+    cal_week_speech(&cal, week_start, today, speech, sizeof speech);
+    BreadAppFrame frame = {
+        .text = text, .speech_text = speech, .computer = 1,
+        .context = (unsigned long)week_start, .dots = dots,
+    };
+    size_t extent, occupied;
+    bread_app_present(app, &frame, &extent, &occupied);
+}
+
+/* ---------------------------------------------------------------- events */
+
+static void handle_event(const BreadEvent *e) {
+    switch (e->kind) {
+    case BREAD_EVENT_ACTIVATED:
+        if (e->screen != SCREEN_DAY) break;
+        if (e->row == ROW_NEW) open_new_form(open_day);
+        else if (e->row >= ROW_APPT) open_appt_menu(e->row - ROW_APPT);
+        else bread_app_feedback(app, FEEDBACK_INVALID);
+        break;
+    case BREAD_EVENT_MENU:
+        if (e->screen != SCREEN_DAY) break;
+        if (e->row >= ROW_APPT) open_appt_menu(e->row - ROW_APPT);
+        else open_new_form(open_day);
+        break;
+    case BREAD_EVENT_ANSWERED:
+        if (e->screen == SCREEN_FORM_A || e->screen == SCREEN_FORM_B) {
+            if (e->screen == form_screen) {
+                if (e->value == 1) form_answered(e->screen);
+                else form_screen = 0;
+            }
+        } else if (e->screen == SCREEN_APPT_MENU) {
+            appt_menu_answered(e->row);
+        } else if (e->screen == SCREEN_CONFIRM_DELETE && e->value == 1) {
+            if (cal_remove(&cal, menu_appt) == 0 && save_calendar() == 0) {
+                refresh_day(0);
+                toast("Deleted");
+            }
+        } else if (e->screen == SCREEN_GOTO && e->value == 1) {
+            goto_answered();
+        }
+        break;
+    case BREAD_EVENT_CLOSED:
+        if (e->screen == SCREEN_DAY) { day_open = 0; free_day_labels(); }
+        else if (e->screen == form_screen) form_screen = 0;
+        break;
+    default: break;
+    }
+}
+
+/* ---------------------------------------------------------------- main */
+
+static void on_signal(int sig) { (void)sig; stopping = 1; }
+
+static int close_app(void) {
+    free_day_labels();
+    while (bread_app_close(app) == 1) {
+        BrtInput ignored;
+        bread_app_poll(app, 10, &ignored);
+    }
+    cal_free(&cal);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (bread_app_abi_version() != BREAD_APP_ABI_VERSION) {
+        fputs("braille calendar: unsupported Bread app ABI\n", stderr);
+        return 3;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--probe")) return bread_app_probe() ? 0 : 3;
+    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--daemon"))) {
+        fputs("usage: braille-calendar [--daemon|--probe]\n", stderr);
+        return 2;
+    }
+    if (argc == 2) {
+        pid_t child = fork();
+        if (child < 0) return 2;
+        if (child) return 0;
+        if (setsid() < 0) return 2;
+        int log = open(LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0600), null = open("/dev/null", O_RDWR);
+        if (null >= 0) { dup2(null, 0); dup2(null, 1); if (null > 2) close(null); }
+        if (log >= 0) { dup2(log, 2); if (log > 2) close(log); }
+    }
+    int lock = open(LOCK_PATH, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
+        fputs("braille calendar: already running\n", stderr);
+        return 1;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_signal;     /* no SA_RESTART, so a signal ends bread_app_poll's wait */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+
+    const char *dir = getenv("BRAILLE_CALENDAR_DIR");
+    if (!dir || !*dir) dir = DEFAULT_DIR;
+    if (make_dirs(dir) < 0) fprintf(stderr, "braille calendar: cannot create %s: %s\n", dir, strerror(errno));
+    snprintf(cal_path, sizeof cal_path, "%s/appointments.tsv", dir);
+    snprintf(settings_path, sizeof settings_path, "%s/settings", dir);
+    cal_init(&cal);
+    if (cal_load(&cal, cal_path) < 0)
+        fprintf(stderr, "braille calendar: reading %s failed: %s\n", cal_path, strerror(errno));
+    load_settings();
+
+    cells = bread_app_cells();
+    if (cells != 20 && cells != 40) return 4;
+    BreadAppOptions options = {APP_NAME, SERVICE, 0, (size_t)cells, 0};
+    app = bread_app_open(&options);
+    if (!app) {
+        fprintf(stderr, "braille calendar: %s\n", bread_app_error());
+        return 3;
+    }
+
+    today = cal_today();
+    go_to_this_week();
+    while (!stopping) {
+        if (bread_app_surface(app, 1, BRT_CAN_BACK) < 0) break;
+        BrtInput in;
+        /* Wake at least once a minute so "today" moves on at midnight. */
+        int ready = bread_app_poll(app, 60000, &in);
+        if (ready < 0 || stopping) break;
+        if (ready == 1 && in.kind != BRT_INPUT_STATE) handle_week_input(&in);
+        BreadEvent e;
+        while (bread_app_event(app, &e) == 1) handle_event(&e);
+        long now = cal_today();
+        if (now != today) {
+            int was_this_week = today >= week_start && today < week_start + 7;
+            today = now;
+            if (was_this_week && !day_open) go_to_this_week();
+            refresh_day(0);
+        }
+        draw_week();
+    }
+    return close_app();
+}

@@ -1,0 +1,179 @@
+# Braille Calendar
+
+A calendar for HumanWare braille displays unlocked with
+[Leaven](https://github.com/LibreBraille/leaven): Braille Reader 2.6 firmware
+(such as the BrailleOne, Brailliant BI 20X and 40X, and APH Chameleon 20 and
+Mantis Q40), and the NLS eReader 3.0.1 and 3.1. It shows a whole week on one
+20-cell line. Press a routing key over a day to open it, read that day's
+appointments, and add, edit or delete them.
+
+Tested on a HumanWare BrailleOne with Braille Reader 2.6. It should work on the
+other models listed, but they haven't been tested yet; reports are welcome in
+the [issues](https://github.com/trasles16-ux/braille-calendar/issues).
+
+## The week line
+
+Each day takes 2 cells, followed by 1 blank cell, so 7 days fill exactly 20
+cells. A week starting Sunday November 29 reads:
+
+```
+29 30  1  2  3  4  5
+```
+
+The line is in computer braille, so each digit is one cell with no number
+sign. Single-digit dates have a blank cell in front of them, so every day
+stays in the same place.
+
+- Dot 8 under a day: today.
+- Dot 7 under a day: it has appointments.
+- Both dots: today, with appointments.
+
+Press `d` to swap the dates for weekday names instead: `su mo tu we th fr sa`.
+
+Routing keys: the 3 keys over a day (its 2 cells and the blank after it)
+all open that day. On a 40-cell display the month and year come after the
+week, and the routing keys past cell 20 do nothing.
+
+## Keys in the week view
+
+- Routing key over a day: open that day.
+- Pan left, or previous: the week before.
+- Pan right, or next: the week after.
+- Enter, or dot 8: open today.
+- `t`: back to this week.
+- `n`: new appointment.
+- `g`: go to a date, such as `december 25` or `friday`.
+- `s`: summary of the week (which days have appointments).
+- `d`: dates or weekday names.
+- `m`: start weeks on Monday or on Sunday.
+- `c`: 12-hour or 24-hour times.
+- `h`: help.
+- Exit (Space+e): back to the main menu. The calendar remembers where you were.
+
+With speech on, the display also reads the week aloud each time it changes.
+
+## The day view
+
+When you open a day, you get a list in the display's own style:
+
+1. The date and how many appointments there are, such as
+   `Today, saturday december 5 2026, 2 appointments`.
+2. Each appointment in time order, such as `9:30 am dentist`. All-day
+   appointments come first.
+3. `New appointment`.
+
+Press Enter on `New appointment` to open a form with title, time, date and
+note fields. Press Enter, or the menu key, on an appointment to edit or
+delete it, or read its details. Exit takes you back to the week.
+
+Everything you type uses your own braille settings, such as UEB Grade 2.
+Only the week line is in computer braille, so that 7 days fit in 20 cells.
+
+Times can be typed as `9:30 am`, `930p`, `2pm`, `14:30`, `noon` or
+`midnight`. Leave the time blank for an all-day appointment.
+
+Dates can be typed as `today`, `tomorrow`, `friday`, `next friday`,
+`december 25`, `dec 25th 2026`, `25 december`, or `12/25/2026`. Without a
+year, a date that has already passed means next year, so `jan 5` typed in
+December is next January. To move an appointment to another day, edit its
+date.
+
+## Installing
+
+You need [Leaven](https://github.com/LibreBraille/leaven) on the display.
+
+If Braille Calendar is in the [Openbread](https://openbread.bussiere.dev/)
+feed, install it from `package manager` on the display: `browse packages`,
+then `braille-calendar`, then `install`. (It has been proposed there; until it
+is accepted, use the steps below.)
+
+### Installing from a computer
+
+1. Download `braille-calendar_<version>_armv7-3.2.ipk` from the
+   [latest release](https://github.com/trasles16-ux/braille-calendar/releases/latest).
+2. On the display, turn on SSH (Settings > developer options > ssh) and find
+   its IP address, such as `192.168.1.42`, under Settings > WiFi > Status.
+   The SSH password is `bread` unless you've changed it.
+3. In a terminal, in the folder with the download, run these with your
+   display's address in place of `READER_IP`, and the file's real name:
+
+```
+scp -O braille-calendar_0.3-1_armv7-3.2.ipk root@READER_IP:/tmp/
+ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.3-1_armv7-3.2.ipk
+ssh root@READER_IP /sbin/reboot
+```
+
+Run all three, in order. Restarting empties `/tmp`, so install before you
+reboot. Commands given straight to `ssh` don't find `opkg` or `reboot` by
+name, which is why they have full paths. If you log in first (`ssh
+root@READER_IP`), plain `opkg` and `reboot` work.
+
+The same steps upgrade an older version. Your appointments are kept.
+
+If `scp` fails, copy it over SSH instead (on Windows, in Command Prompt, not
+PowerShell):
+
+```
+ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.3-1_armv7-3.2.ipk
+ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar.ipk
+```
+
+After the reboot, `calendar` is in the main menu, just before the clock.
+
+To remove it: `ssh root@READER_IP /opt/bin/opkg remove braille-calendar`, then reboot.
+
+## Where your appointments are kept
+
+`/opt/var/lib/braille-calendar/appointments.tsv`, one per line:
+date, time (`-` for all day), title and note, separated by tabs. It is a
+plain text file, so you can back it up or edit it over SSH. Removing the
+package leaves it in place. A factory reset erases it.
+
+Errors go to `/tmp/braille-calendar.log`.
+
+## Building
+
+Built on Linux (WSL or Docker is fine) with Debian's
+`crossbuild-essential-armhf`, `make`, `python3`, and
+[breadpkg](https://github.com/LibreBraille/breadpkg) (Go 1.24):
+
+```
+breadpkg build .                       # dist/braille-calendar_<version>_armv7-3.2.ipk
+sh build.sh path/to/bread-sdk out      # just the binary
+```
+
+Host tests for the calendar logic need no ARM tools:
+
+```
+cc -std=gnu11 -Wall -Wextra -Isource tests/test_calendar.c source/calendar.c -o test && ./test
+```
+
+## Files
+
+- `source/calendar.c`, `calendar.h`: dates, time parsing, storage and the week line, with no SDK
+  dependency.
+- `source/main.c`: the display, keys and screens, using the Bread SDK.
+- `tests/test_calendar.c`: host tests.
+- `build.sh`: cross-compiles against the Bread SDK.
+- `package.yaml`: breadpkg recipe; registers the main-menu entry.
+
+## Thanks
+
+This app only exists because of the [LibreBraille](https://github.com/LibreBraille)
+projects: [Leaven](https://github.com/LibreBraille/leaven), which opens these
+displays up; the [Bread SDK](https://github.com/LibreBraille/bread-sdk), which
+gives apps the display, keys and the reader's own lists and forms;
+[breadpkg](https://github.com/LibreBraille/breadpkg); and the
+[Openbread](https://openbread.bussiere.dev/) feed. Questions about them belong
+on their [Discord](https://discord.gg/GFyGvpxPa). Braille Calendar is an
+independent app, not made or supported by LibreBraille, HumanWare, APH or NLS.
+
+## How it was made
+
+The code was written with Claude, Anthropic's AI assistant, from the
+maintainer's design and requests, and tested by the maintainer on a BrailleOne. The calendar logic has automated tests (`tests/`),
+and every build is checked with the Bread SDK's ABI checker.
+
+## License
+
+MIT, in [LICENSE](LICENSE).

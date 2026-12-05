@@ -1,0 +1,82 @@
+/* Calendar logic with no Bread SDK dependency, so it can be tested on any host. */
+#ifndef BRAILLE_CALENDAR_H
+#define BRAILLE_CALENDAR_H
+#include <stddef.h>
+#include <stdint.h>
+
+#define WEEK_CELLS 20          /* 7 days x 2 cells + 6 separators */
+#define TITLE_MAX 160
+#define NOTE_MAX 480
+#define ALL_DAY (-1)
+
+/* ---- Dates, as days since 1970-01-01 (proleptic Gregorian, no time zone involved). ---- */
+typedef struct { int year, month, day; } CivilDate;
+long cal_days_from_civil(int year, int month, int day);
+CivilDate cal_civil_from_days(long days);
+int cal_weekday(long days);                       /* 0 Sunday .. 6 Saturday */
+long cal_week_start(long day, int monday_first);  /* first day of the week holding DAY */
+int cal_days_in_month(int year, int month);
+long cal_today(void);                             /* from the device clock and /etc/localtime */
+
+extern const char *const cal_weekday_names[7];    /* "sunday".. */
+extern const char *const cal_month_names[13];     /* [1] "january".. */
+
+/* "12/25", "12/25/2026", "12/25/26", "2026-12-25", "december 25", "dec 25th 2026",
+ * "25 december", "today", "tomorrow", "yesterday", "friday", "fri", "next friday".
+ * Without a year, a date already past this year means next year. TODAY anchors the words.
+ * 0 and *DAYS on success, -1 when not a valid date. */
+int cal_parse_date(const char *text, long today, long *days);
+/* "9", "930", "9:30", "9.30", "9:30pm", "9:30 p.m.", "21:30", "noon", "midnight".
+ * 0 and *MINUTES (0..1439), 1 for blank (all day), -1 when not understood. */
+int cal_parse_time(const char *text, int *minutes);
+/* "9:30 am" (clock24 0) or "09:30" (clock24 1); ALL_DAY gives "all day". */
+void cal_format_time(int minutes, int clock24, char *out, size_t size);
+/* "12/05/2026" */
+void cal_format_date_short(long day, char *out, size_t size);
+/* "saturday december 5 2026" */
+void cal_format_date_long(long day, char *out, size_t size);
+
+/* ---- Appointments. ---- */
+typedef struct {
+    uint32_t id;               /* stable while the app runs, never 0 */
+    long day;
+    int minute;                /* 0..1439, or ALL_DAY */
+    char title[TITLE_MAX];
+    char note[NOTE_MAX];
+} Appointment;
+
+typedef struct {
+    Appointment *items;
+    size_t count, capacity;
+    uint32_t next_id;
+} Calendar;
+
+void cal_init(Calendar *);
+void cal_free(Calendar *);
+/* Reads PATH (a missing file is an empty calendar). 0, or -1 on a read error. Bad lines are skipped. */
+int cal_load(Calendar *, const char *path);
+/* Writes PATH atomically (temporary file, fsync, rename). 0 or -1. */
+int cal_save(const Calendar *, const char *path);
+/* Adds and keeps the list sorted; returns the new id, or 0 when out of memory. */
+uint32_t cal_add(Calendar *, long day, int minute, const char *title, const char *note);
+/* Replaces fields of an existing appointment and re-sorts. 0, or -1 if ID is unknown. */
+int cal_update(Calendar *, uint32_t id, long day, int minute, const char *title, const char *note);
+int cal_remove(Calendar *, uint32_t id);
+Appointment *cal_find(Calendar *, uint32_t id);
+size_t cal_count_on(const Calendar *, long day);
+/* Fills OUT with up to MAX pointers to DAY's appointments in time order (all-day first);
+ * returns the total number on that day. */
+size_t cal_list_day(Calendar *, long day, Appointment **out, size_t max);
+
+/* ---- The 20-cell week line. ---- */
+/* TEXT gets WEEK_CELLS characters + NUL: "29 30  1  2  3  4  5" (dates) or
+ * "su mo tu we th fr sa" (names). DOTS gets WEEK_CELLS bytes to add on top:
+ * dot 7 (0x40) under a day with appointments, dot 8 (0x80) under today. */
+void cal_week_line(const Calendar *, long week_start, long today, int show_names,
+                   char text[WEEK_CELLS + 1], uint8_t dots[WEEK_CELLS]);
+/* The day a routing key on display cell CELL means, 0..6, or -1 past the week. */
+int cal_route_to_day(unsigned cell);
+/* Speech for the week line: dates covered and which days have appointments. */
+void cal_week_speech(const Calendar *, long week_start, long today, char *out, size_t size);
+
+#endif
