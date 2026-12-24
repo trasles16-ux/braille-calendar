@@ -67,6 +67,40 @@ static void test_parse_date(void) {
     CHECK(cal_parse_date("next", today, &d) < 0);
     CHECK(cal_parse_date("soon", today, &d) < 0);
     CHECK(cal_parse_date("12/25 at 3", today, &d) < 0);
+    /* Relative dates (issue #1): f2w, b2y and wordier forms. */
+    CHECK(cal_parse_date("f2w", today, &d) == 0 && d == today + 14);
+    CHECK(cal_parse_date("b2y", today, &d) == 0 && d == D(2024, 12, 5));
+    CHECK(cal_parse_date("F3D", today, &d) == 0 && d == today + 3);
+    CHECK(cal_parse_date("b1m", today, &d) == 0 && d == D(2026, 11, 5));
+    CHECK(cal_parse_date("+10d", today, &d) == 0 && d == today + 10);
+    CHECK(cal_parse_date("-1w", today, &d) == 0 && d == today - 7);
+    CHECK(cal_parse_date("f 2 weeks", today, &d) < 0);          /* f must be followed by a number */
+    CHECK(cal_parse_date("f2 weeks", today, &d) == 0 && d == today + 14);
+    CHECK(cal_parse_date("in 3 days", today, &d) == 0 && d == today + 3);
+    CHECK(cal_parse_date("3 days", today, &d) == 0 && d == today + 3);
+    CHECK(cal_parse_date("2 weeks ago", today, &d) == 0 && d == today - 14);
+    CHECK(cal_parse_date("a month ago", today, &d) == 0 && d == D(2026, 11, 5));
+    CHECK(cal_parse_date("in a year", today, &d) == 0 && d == D(2027, 12, 5));
+    CHECK(cal_parse_date("next week", today, &d) == 0 && d == today + 7);
+    CHECK(cal_parse_date("last month", today, &d) == 0 && d == D(2026, 11, 5));
+    CHECK(cal_parse_date("next year", today, &d) == 0 && d == D(2027, 12, 5));
+    CHECK(cal_parse_date("in 3 days ago", today, &d) < 0);
+    CHECK(cal_parse_date("next fortnight", today, &d) < 0);
+    CHECK(cal_parse_date("f2x", today, &d) < 0);
+    /* Still dates, not relative: */
+    CHECK(cal_parse_date("next friday", today, &d) == 0 && d == D(2026, 12, 18));
+    CHECK(cal_parse_date("25 december", today, &d) == 0 && d == D(2026, 12, 25));
+    CHECK(cal_parse_date("2026-03-04", today, &d) == 0 && d == D(2026, 3, 4));
+    /* Month and year moves keep the day, or the month's last day. */
+    CHECK(cal_add_months(D(2026, 1, 31), 1) == D(2026, 2, 28));
+    CHECK(cal_add_months(D(2028, 1, 31), 1) == D(2028, 2, 29));
+    CHECK(cal_add_months(D(2026, 3, 31), -1) == D(2026, 2, 28));
+    CHECK(cal_add_months(D(2026, 12, 15), 1) == D(2027, 1, 15));
+    CHECK(cal_add_months(D(2026, 1, 15), -1) == D(2025, 12, 15));
+    CHECK(cal_add_months(D(2026, 1, 15), -25) == D(2023, 12, 15));
+    CHECK(cal_move(D(2028, 2, 29), 1, 'y') == D(2029, 2, 28));
+    CHECK(cal_move(today, -3, 'd') == today - 3);
+
     /* The form shows "december 5 2026"; it must read back to the same day. */
     for (long day = D(2026, 1, 1); day < D(2028, 1, 1); day++) {
         CivilDate c = cal_civil_from_days(day);

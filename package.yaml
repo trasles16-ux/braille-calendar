@@ -1,6 +1,6 @@
 package:
   name: braille-calendar
-  version: "0.3-1"
+  version: "0.4.0-1"
   arch: armv7-3.2
   abi: firmware
   description: A week on one 20-cell braille line; routing keys open a day to read and add appointments.
@@ -15,10 +15,9 @@ package:
   targets: [braille-reader-2.6.0, nls-ereader-3.0.1, nls-ereader-3.1.0]
 
 sources:
-  # Headers, the library to link against and the glibc compatibility shims;
-  # the same pinned SDK release openbread builds Package Manager with.
-  - url: https://github.com/LibreBraille/bread-sdk/archive/refs/tags/v0.4.3.tar.gz
-    sha256: "44505ba19e3235166fc506ab594a8c6ac8063e88de07a4ad57f4f497688a943a"
+  # Headers, the library to link against and the glibc compatibility shims.
+  - url: https://git.librebraille.org/LibreBraille/bread-sdk/archive/v0.4.7.tar.gz
+    sha256: "a8711faecc259d5160fef1309c325f67caa54f46038eadb322ccbcd954678151"
     strip: 1
     dir: bread-sdk
 

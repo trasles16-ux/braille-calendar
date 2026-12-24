@@ -1,7 +1,7 @@
 # Braille Calendar
 
 A calendar for HumanWare braille displays unlocked with
-[Leaven](https://github.com/LibreBraille/leaven): Braille Reader 2.6 firmware
+[Leaven](https://git.librebraille.org/LibreBraille/leaven): Braille Reader 2.6 firmware
 (such as the BrailleOne, Brailliant BI 20X and 40X, and APH Chameleon 20 and
 Mantis Q40), and the NLS eReader 3.0.1 and 3.1. It shows a whole week on one
 20-cell line. Press a routing key over a day to open it, read that day's
@@ -37,18 +37,27 @@ week, and the routing keys past cell 20 do nothing.
 ## Keys in the week view
 
 - Routing key over a day: open that day.
+- Space+dot 3, or Space+dot 6: the day before, or after.
+- Space+dot 2, or Space+dot 5: the week before, or after.
+- Space+dots 1-3, or Space+dots 4-6: the month before, or after.
+- Space+dots 1-2-3, or Space+dots 4-5-6: the year before, or after.
 - Pan left, or previous: the week before.
 - Pan right, or next: the week after.
-- Enter, or dot 8: open today.
-- `t`: back to this week.
-- `n`: new appointment.
-- `g`: go to a date, such as `december 25` or `friday`.
+- Enter, or dot 8: open the selected day.
+- `t`: select today.
+- `n`: new appointment on the selected day.
+- `g`: go to a date, such as `december 25`, `friday`, `f2w` or `next month`.
 - `s`: summary of the week (which days have appointments).
 - `d`: dates or weekday names.
 - `m`: start weeks on Monday or on Sunday.
 - `c`: 12-hour or 24-hour times.
 - `h`: help.
 - Exit (Space+e): back to the main menu. The calendar remembers where you were.
+
+One day is selected, today at first, and Enter opens it. The week line has no
+room to mark it, so each move shows the selected date and its number of
+appointments for a moment, such as `Tuesday december 8 2026, 2 appointments`.
+The week line follows the selection.
 
 With speech on, the display also reads the week aloud each time it changes.
 
@@ -78,14 +87,19 @@ year, a date that has already passed means next year, so `jan 5` typed in
 December is next January. To move an appointment to another day, edit its
 date.
 
+In go to date (`g`), you can also move forward or back from the selected day:
+`f2w` is forward 2 weeks and `b1y` back 1 year, with `d` for days and `m` for
+months (`+3d` and `-1m` work too). Or type it out: `in 3 days`, `2 weeks ago`,
+`next month`, `last year`.
+
 ## Installing
 
-You need [Leaven](https://github.com/LibreBraille/leaven) on the display.
+You need [Leaven](https://git.librebraille.org/LibreBraille/leaven) on the display.
 
-If Braille Calendar is in the [Openbread](https://openbread.bussiere.dev/)
-feed, install it from `package manager` on the display: `browse packages`,
-then `braille-calendar`, then `install`. (It has been proposed there; until it
-is accepted, use the steps below.)
+Braille Calendar is in the [Openbread](https://openbread.librebraille.org/)
+feed. Install it from `package manager` on the display: `check for updates`,
+then `browse packages`, `braille-calendar` and `install`. The steps below are
+for installing a version by hand.
 
 ### Installing from a computer
 
@@ -98,8 +112,8 @@ is accepted, use the steps below.)
    display's address in place of `READER_IP`, and the file's real name:
 
 ```
-scp -O braille-calendar_0.3-1_armv7-3.2.ipk root@READER_IP:/tmp/
-ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.3-1_armv7-3.2.ipk
+scp -O braille-calendar_0.4.0-1_armv7-3.2.ipk root@READER_IP:/tmp/
+ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.4.0-1_armv7-3.2.ipk
 ssh root@READER_IP /sbin/reboot
 ```
 
@@ -114,7 +128,7 @@ If `scp` fails, copy it over SSH instead (on Windows, in Command Prompt, not
 PowerShell):
 
 ```
-ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.3-1_armv7-3.2.ipk
+ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.4.0-1_armv7-3.2.ipk
 ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar.ipk
 ```
 
@@ -135,7 +149,7 @@ Errors go to `/tmp/braille-calendar.log`.
 
 Built on Linux (WSL or Docker is fine) with Debian's
 `crossbuild-essential-armhf`, `make`, `python3`, and
-[breadpkg](https://github.com/LibreBraille/breadpkg) (Go 1.24):
+[breadpkg](https://git.librebraille.org/LibreBraille/breadpkg) (Go 1.24):
 
 ```
 breadpkg build .                       # dist/braille-calendar_<version>_armv7-3.2.ipk
@@ -160,11 +174,11 @@ cc -std=gnu11 -Wall -Wextra -Isource tests/test_calendar.c source/calendar.c -o 
 ## Thanks
 
 This app only exists because of the [LibreBraille](https://github.com/LibreBraille)
-projects: [Leaven](https://github.com/LibreBraille/leaven), which opens these
-displays up; the [Bread SDK](https://github.com/LibreBraille/bread-sdk), which
+projects: [Leaven](https://git.librebraille.org/LibreBraille/leaven), which opens these
+displays up; the [Bread SDK](https://git.librebraille.org/LibreBraille/bread-sdk), which
 gives apps the display, keys and the reader's own lists and forms;
-[breadpkg](https://github.com/LibreBraille/breadpkg); and the
-[Openbread](https://openbread.bussiere.dev/) feed. Questions about them belong
+[breadpkg](https://git.librebraille.org/LibreBraille/breadpkg); and the
+[Openbread](https://openbread.librebraille.org/) feed. Questions about them belong
 on their [Discord](https://discord.gg/GFyGvpxPa). Braille Calendar is an
 independent app, not made or supported by LibreBraille, HumanWare, APH or NLS.
 

@@ -117,9 +117,92 @@ static int date_tokens(const char *s, DateToken *tok, int max) {
     return n;
 }
 
+long cal_add_months(long day, int months) {
+    CivilDate c = cal_civil_from_days(day);
+    long m = (long)c.year * 12 + (c.month - 1) + months;
+    int y = (int)(m >= 0 ? m / 12 : (m - 11) / 12), mo = (int)(m - (long)y * 12) + 1;
+    int d = c.day, last = cal_days_in_month(y, mo);
+    return cal_days_from_civil(y, mo, d > last ? last : d);   /* Jan 31 + 1 month: Feb 28/29 */
+}
+
+long cal_move(long day, int count, char unit) {
+    switch (unit) {
+    case 'd': return day + count;
+    case 'w': return day + 7L * count;
+    case 'm': return cal_add_months(day, count);
+    case 'y': return cal_add_months(day, 12 * count);
+    default: return day;
+    }
+}
+
+/* A unit word or letter: d day, w week, m month, y year; 0 if not one. */
+static char unit_of(const char *w) {
+    static const struct { const char *word; char unit; } units[] = {
+        {"d", 'd'}, {"day", 'd'}, {"days", 'd'}, {"w", 'w'}, {"wk", 'w'}, {"week", 'w'},
+        {"weeks", 'w'}, {"m", 'm'}, {"mo", 'm'}, {"month", 'm'}, {"months", 'm'}, {"y", 'y'},
+        {"yr", 'y'}, {"year", 'y'}, {"years", 'y'}};
+    for (size_t i = 0; i < sizeof units / sizeof *units; i++)
+        if (!strcmp(w, units[i].word)) return units[i].unit;
+    return 0;
+}
+
+/* Relative dates: "f2w", "b2y", "+3d", "-1m", "in 3 days", "3 days", "2 weeks ago",
+ * "next week", "last month", "next year". 1 and *DAYS when S is one, 0 when it isn't. */
+static int parse_relative(const char *s, long today, long *days) {
+    /* f2w / b2y / +3d / -1m, written together. */
+    if ((s[0] == 'f' || s[0] == 'b' || s[0] == '+' || s[0] == '-') && isdigit((unsigned char)s[1])) {
+        int sign = (s[0] == 'f' || s[0] == '+') ? 1 : -1;
+        const char *p = s + 1;
+        long n = 0;
+        while (isdigit((unsigned char)*p) && n < 10000) n = n * 10 + (*p++ - '0');
+        while (*p == ' ') p++;
+        char unit = unit_of(p);
+        if (unit && n <= 1000) { *days = cal_move(today, (int)(sign * n), unit); return 1; }
+        return 0;
+    }
+    char word[4][16];
+    int n = 0;
+    const char *p = s;
+    while (*p && n < 4) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        size_t len = 0;
+        while (*p && *p != ' ' && len + 1 < sizeof word[n]) word[n][len++] = *p++;
+        word[n++][len] = 0;
+        while (*p && *p != ' ') p++;
+    }
+    if (*p || n < 2) return 0;
+    /* next week, last month, this year... */
+    if (n == 2 && unit_of(word[1]) && word[1][1]) {
+        int step = !strcmp(word[0], "next") ? 1 : !strcmp(word[0], "last") || !strcmp(word[0], "previous") ? -1 : 0;
+        if (step) {
+            *days = cal_move(today, step, unit_of(word[1]));
+            return 1;
+        }
+    }
+    /* in 3 days, 3 days, 2 weeks ago, a week ago */
+    int at = !strcmp(word[0], "in") ? 1 : 0;
+    int ago = !strcmp(word[n - 1], "ago");
+    if (n - at - ago != 2) return 0;
+    long count = 0;
+    const char *num = word[at];
+    if (!strcmp(num, "a") || !strcmp(num, "one")) count = 1;
+    else {
+        for (const char *q = num; *q; q++) {
+            if (!isdigit((unsigned char)*q) || count > 1000) return 0;
+            count = count * 10 + (*q - '0');
+        }
+    }
+    char unit = unit_of(word[at + 1]);
+    if (!unit || !word[at + 1][1] || (at && ago) || count > 1000) return 0;
+    *days = cal_move(today, (int)(ago ? -count : count), unit);
+    return 1;
+}
+
 int cal_parse_date(const char *text, long today, long *days) {
     char s[64];
     trim_lower(text, s, sizeof s);
+    if (parse_relative(s, today, days)) return 0;
     DateToken tok[4];
     int n = date_tokens(s, tok, 4);
     if (n <= 0) return -1;
@@ -469,4 +552,10 @@ void cal_week_speech(const Calendar *cal, long week_start, long today, char *out
     ADD("%s", any ? "." : " No appointments.");
     if (size && out[0] >= 'a' && out[0] <= 'z') out[0] = (char)(out[0] - 'a' + 'A');   /* the month starts the sentence */
 #undef ADD
+}
+
+int cal_parse_relative(const char *text, long from, long *days) {
+    char s[64];
+    trim_lower(text, s, sizeof s);
+    return parse_relative(s, from, days) ? 0 : -1;
 }

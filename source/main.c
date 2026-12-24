@@ -49,7 +49,7 @@ static char cal_path[PATH_MAX], settings_path[PATH_MAX];
 
 static struct { int monday_first, clock24, show_names; } settings;
 
-static long today, week_start;
+static long today, week_start, sel_day;   /* sel_day: the selected day, which Enter opens */
 static int day_open;            /* SCREEN_DAY is on the stack */
 static long open_day;           /* the day it shows */
 static char **day_labels;       /* its row labels, kept until the next refresh */
@@ -67,10 +67,15 @@ static const char help_text[] =
     "followed by a blank cell. Dot 8 under a day marks today. Dot 7 under a day means it has "
     "appointments.\n\n"
     "Press the routing key over a day to open it.\n"
+    "One day is selected: today, at first. Moving shows the selected day and its appointments.\n"
+    "Space with dot 3, or dot 6: The day before, or after.\n"
+    "Space with dot 2, or dot 5: The week before, or after.\n"
+    "Space with dots 1 3, or dots 4 6: The month before, or after.\n"
+    "Space with dots 1 2 3, or dots 4 5 6: The year before, or after.\n"
     "Pan left, or previous: The week before. Pan right, or next: The week after.\n"
-    "Enter, or dot 8: Open today.\n"
-    "t: Back to this week.\n"
-    "n: New appointment.\n"
+    "Enter, or dot 8: Open the selected day.\n"
+    "t: Select today.\n"
+    "n: New appointment on the selected day.\n"
     "g: Go to a date.\n"
     "s: Summary of the week.\n"
     "d: Switch between dates and weekday names (su mo tu we th fr sa).\n"
@@ -85,7 +90,9 @@ static const char help_text[] =
     "Only the week line is in computer braille, so that 7 days fit.\n"
     "Times: 9:30 am, 930p, 2pm, 14:30, noon. Leave the time blank for an all day appointment.\n"
     "Dates: today, tomorrow, friday, next friday, december 25, dec 25 2026, 25 december, or "
-    "month/day/year such as 12/25/2026. Without a year, a date that has passed means next year.\n";
+    "month/day/year such as 12/25/2026. Without a year, a date that has passed means next year.\n"
+    "In go to date, also forward or back from the selected day: f2w is forward 2 weeks, b1y back 1 "
+    "year, with d for days and m for months. Or in 3 days, 2 weeks ago, next month, last year.\n";
 
 /* ---------------------------------------------------------------- storage */
 
@@ -208,6 +215,7 @@ static void open_day_view(long day) {
     }
     day_open = 1;
     open_day = day;
+    sel_day = day;
     week_start = cal_week_start(day, settings.monday_first);
     refresh_day(0);
 }
@@ -352,14 +360,63 @@ static void show_week_summary(void) {
     bread_app_message(app, SCREEN_MESSAGE, text, 0, 0);
 }
 
-static void go_to_this_week(void) { week_start = cal_week_start(today, settings.monday_first); }
+/* Selects DAY: the week line shows its week, and Enter opens it. ANNOUNCE shows (and speaks) the
+ * date and its appointments, since the week line has no room to mark which day is selected. */
+static void select_day(long day, int announce) {
+    sel_day = day;
+    week_start = cal_week_start(day, settings.monday_first);
+    if (!announce) return;
+    char date[64], text[128];
+    cal_format_date_long(day, date, sizeof date);
+    size_t count = cal_count_on(&cal, day);
+    snprintf(text, sizeof text, "%s%s, %zu appointment%s", day == today ? "Today, " : "", date, count,
+             count == 1 ? "" : "s");
+    if (day != today && text[0] >= 'a' && text[0] <= 'z') text[0] = (char)(text[0] - 'a' + 'A');
+    toast(text);
+}
+
+static void go_to_this_week(void) { select_day(today, 0); }
+
+/* The movement chords (issue #1), as key codes: Space (0xF800) with dots, bit n-1 for dot n. */
+static const struct { uint32_t code; int count; char unit; } moves[] = {
+    {0xF804, -1, 'd'}, {0xF820, 1, 'd'},    /* Space+3, Space+6: a day */
+    {0xF802, -1, 'w'}, {0xF810, 1, 'w'},    /* Space+2, Space+5: a week */
+    {0xF805, -1, 'm'}, {0xF828, 1, 'm'},    /* Space+1-3, Space+4-6: a month */
+    {0xF807, -1, 'y'}, {0xF838, 1, 'y'},    /* Space+1-2-3, Space+4-5-6: a year */
+};
+
+/* A movement chord: 1 when CODE is one and the selection moved. */
+static int handle_move(uint32_t code) {
+    code &= ~(uint32_t)0x2010000;   /* the firmware's 0x10000 and NLS "fake space" bits */
+    for (size_t i = 0; i < sizeof moves / sizeof *moves; i++)
+        if (moves[i].code == code) {
+            select_day(cal_move(sel_day, moves[i].count, moves[i].unit), 1);
+            return 1;
+        }
+    return 0;
+}
+
+/* Logs which movement chords the firmware keeps for itself (never delivered) or resolves to
+ * commands, once at startup, to find free chords on other models. */
+static void log_move_keys(void) {
+    static const char *const contexts[] = {"PlatformBaseApp", "BaseApp", "baker", "Container", "Prompt"};
+    for (size_t i = 0; i < sizeof moves / sizeof *moves; i++)
+        for (size_t c = 0; c < sizeof contexts / sizeof *contexts; c++) {
+            char name[64];
+            if (bread_app_key_command(app, moves[i].code, contexts[c], name, sizeof name) == 1)
+                fprintf(stderr, "braille calendar: key %#x is %s in %s\n", (unsigned)moves[i].code,
+                        name, contexts[c]);
+        }
+}
 
 static void goto_answered(void) {
     char text[FIELD_BUFFER];
     long day;
     if (bread_app_value_text(app, SCREEN_GOTO, text, sizeof text) < 0) return;
-    if (cal_parse_date(text, today, &day) < 0) {
-        bread_app_message(app, SCREEN_MESSAGE, "Date not understood. Try december 25, tomorrow, friday or 12/25/2026.",
+    /* Relative dates ("f2w", "next month") count from the selected day; others ("tomorrow",
+     * "friday", "december 25") from today. */
+    if (cal_parse_relative(text, sel_day, &day) < 0 && cal_parse_date(text, today, &day) < 0) {
+        bread_app_message(app, SCREEN_MESSAGE, "Date not understood. Try december 25, tomorrow, f2w, next month or 12/25/2026.",
                           0, FEEDBACK_ERROR);
         return;
     }
@@ -374,13 +431,20 @@ static void handle_week_input(const BrtInput *in) {
         else open_day_view(week_start + d);
         break;
     }
+    case BRT_INPUT_RAW:
+        /* A chord the firmware leaves unresolved (with BRT_RAW_TERMINAL). */
+        if (!handle_move(in->value)) bread_app_feedback(app, FEEDBACK_INVALID);
+        break;
     case BRT_INPUT_COMMAND:
+        /* A movement chord the firmware resolved to a command (such as Space+2 as pan left)
+         * keeps its code: the chord wins, so its meaning is the same on every model. */
+        if (in->command != BRT_COMMAND_BACK && handle_move(in->value)) break;
         switch (in->command) {
         case BRT_COMMAND_BACK: bread_app_home(app); break;
-        case BRT_COMMAND_PREVIOUS: case BRT_COMMAND_PAN_LEFT: week_start -= 7; break;
-        case BRT_COMMAND_NEXT: case BRT_COMMAND_PAN_RIGHT: week_start += 7; break;
+        case BRT_COMMAND_PREVIOUS: case BRT_COMMAND_PAN_LEFT: select_day(sel_day - 7, 0); break;
+        case BRT_COMMAND_NEXT: case BRT_COMMAND_PAN_RIGHT: select_day(sel_day + 7, 0); break;
         case BRT_COMMAND_FIRST: case BRT_COMMAND_LAST: go_to_this_week(); break;
-        case BRT_COMMAND_SELECT: open_day_view(today); break;
+        case BRT_COMMAND_SELECT: open_day_view(sel_day); break;
         default: break;
         }
         break;
@@ -388,10 +452,10 @@ static void handle_week_input(const BrtInput *in) {
         uint32_t c = in->value;
         if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
         switch (c) {
-        case 't': go_to_this_week(); break;
-        case 'n': open_new_form(today >= week_start && today < week_start + 7 ? today : week_start); break;
+        case 't': select_day(today, 1); break;
+        case 'n': open_new_form(sel_day); break;
         case 'g':
-            bread_app_value(app, SCREEN_GOTO, "Go to date, such as december 25 or friday", "",
+            bread_app_value(app, SCREEN_GOTO, "Go to date, such as december 25, friday, f2w or b1y", "",
                             BREAD_TEXT_OK, BREAD_TEXT_CANCEL, 0);
             break;
         case 's': show_week_summary(); break;
@@ -401,9 +465,8 @@ static void handle_week_input(const BrtInput *in) {
             toast(settings.show_names ? "Weekday names" : "Dates");
             break;
         case 'm': {
-            long anchor = today >= week_start && today < week_start + 7 ? today : week_start + 3;
             settings.monday_first = !settings.monday_first;
-            week_start = cal_week_start(anchor, settings.monday_first);
+            select_day(sel_day, 0);
             save_settings();
             toast(settings.monday_first ? "Weeks start on monday" : "Weeks start on sunday");
             break;
@@ -553,8 +616,9 @@ int main(int argc, char **argv) {
 
     today = cal_today();
     go_to_this_week();
+    log_move_keys();
     while (!stopping) {
-        if (bread_app_surface(app, 1, BRT_CAN_BACK) < 0) break;
+        if (bread_app_surface(app, 1, BRT_CAN_BACK | BRT_RAW_TERMINAL) < 0) break;
         BrtInput in;
         /* Wake at least once a minute so "today" moves on at midnight. */
         int ready = bread_app_poll(app, 60000, &in);
@@ -564,9 +628,9 @@ int main(int argc, char **argv) {
         while (bread_app_event(app, &e) == 1) handle_event(&e);
         long now = cal_today();
         if (now != today) {
-            int was_this_week = today >= week_start && today < week_start + 7;
+            int was_today = sel_day == today;   /* the selection follows today past midnight */
             today = now;
-            if (was_this_week && !day_open) go_to_this_week();
+            if (was_today && !day_open) go_to_this_week();
             refresh_day(0);
         }
         draw_week();

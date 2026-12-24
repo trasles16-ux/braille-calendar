@@ -3,3 +3,4 @@ out/
 .breadpkg/
 *.o
 /test
+installcal.cmd

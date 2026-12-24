@@ -26,6 +26,13 @@ extern const char *const cal_month_names[13];     /* [1] "january".. */
  * Without a year, a date already past this year means next year. TODAY anchors the words.
  * 0 and *DAYS on success, -1 when not a valid date. */
 int cal_parse_date(const char *text, long today, long *days);
+/* Also relative: "f2w", "b2y", "+3d", "-1m", "in 3 days", "2 weeks ago", "next month", "last year". */
+/* DAY moved by COUNT units: 'd' days, 'w' weeks, 'm' months, 'y' years. A month or year move keeps
+ * the day of the month, or the month's last day when it has fewer (Jan 31 + 1 month: Feb 28). */
+long cal_move(long day, int count, char unit);
+/* Only the relative forms, counted from FROM (such as the selected day): 0 and *DAYS, or -1. */
+int cal_parse_relative(const char *text, long from, long *days);
+long cal_add_months(long day, int months);
 /* "9", "930", "9:30", "9.30", "9:30pm", "9:30 p.m.", "21:30", "noon", "midnight".
  * 0 and *MINUTES (0..1439), 1 for blank (all day), -1 when not understood. */
 int cal_parse_time(const char *text, int *minutes);
