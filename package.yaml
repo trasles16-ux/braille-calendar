@@ -1,6 +1,6 @@
 package:
   name: braille-calendar
-  version: "0.5.0-1"
+  version: "0.5.1-1"
   arch: armv7-3.2
   abi: firmware
   description: A week on one 20-cell braille line; routing keys open a day to read and add appointments.

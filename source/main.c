@@ -41,7 +41,7 @@
 
 enum { SCREEN_DAY = 10, SCREEN_FORM_A = 20, SCREEN_FORM_B = 21, SCREEN_APPT_MENU = 30,
        SCREEN_CONFIRM_DELETE = 31, SCREEN_MESSAGE = 40, SCREEN_DETAILS = 41, SCREEN_HELP = 50,
-       SCREEN_GOTO = 60 };
+       SCREEN_GOTO = 60, SCREEN_ZONE = 70 };
 enum { ROW_HEADER = 1, ROW_NEW = 2, ROW_APPT = 1000, ROW_EXT = 0x40000000 };   /* + an id */
 enum { FIELD_TITLE = 1, FIELD_TIME = 2, FIELD_DATE = 3, FIELD_NOTE = 4 };
 enum { MENU_EDIT = 1, MENU_DELETE = 2, MENU_DETAILS = 3 };
@@ -61,7 +61,7 @@ static int fetch_manual;          /* started with r: say how it went */
 static time_t last_fetch;
 static char cal_path[PATH_MAX], settings_path[PATH_MAX];
 
-static struct { int monday_first, clock24, show_names; } settings;
+static struct { int monday_first, clock24, show_names, zone_asked; char zone[64]; } settings;
 
 static long today, week_start, sel_day;   /* sel_day: the selected day, which Enter opens */
 static int day_open;            /* SCREEN_DAY is on the stack */
@@ -93,6 +93,7 @@ static const char help_text[] =
     "g: Go to a date.\n"
     "s: Summary of the week.\n"
     "r: Update the outside calendars now.\n"
+    "z: Choose your time zone, for outside calendars' times.\n"
     "d: Switch between dates and weekday names (su mo tu we th fr sa).\n"
     "m: Start weeks on monday or on sunday.\n"
     "c: Switch between 12 and 24 hour times.\n"
@@ -137,6 +138,11 @@ static void load_settings(void) {
         if (sscanf(line, "monday_first=%d", &value) == 1) settings.monday_first = !!value;
         else if (sscanf(line, "clock24=%d", &value) == 1) settings.clock24 = !!value;
         else if (sscanf(line, "show_names=%d", &value) == 1) settings.show_names = !!value;
+        else if (sscanf(line, "zone_asked=%d", &value) == 1) settings.zone_asked = !!value;
+        else if (!strncmp(line, "timezone=", 9)) {
+            line[strcspn(line, "\r\n")] = 0;
+            snprintf(settings.zone, sizeof settings.zone, "%s", line + 9);
+        }
     }
     fclose(f);
 }
@@ -146,10 +152,94 @@ static void save_settings(void) {
     snprintf(tmp, sizeof tmp, "%s.tmp", settings_path);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "monday_first=%d\nclock24=%d\nshow_names=%d\n",
-            settings.monday_first, settings.clock24, settings.show_names);
+    fprintf(f, "monday_first=%d\nclock24=%d\nshow_names=%d\nzone_asked=%d\ntimezone=%s\n",
+            settings.monday_first, settings.clock24, settings.show_names, settings.zone_asked,
+            settings.zone);
     if (fclose(f) == 0) rename(tmp, settings_path);
     else unlink(tmp);
+}
+
+/* ---------------------------------------------------------------- time zone
+ * The firmware keeps the time zone you set to itself; Linux under it runs on UTC. Outlook and
+ * Google times are converted with this zone (the display's own zone database, with daylight
+ * saving), and it decides when "today" changes. Your own appointments are plain local times. */
+
+static const struct { const char *label, *zone; } zones[] = {
+    {"South Africa, Johannesburg", "Africa/Johannesburg"},
+    {"Zimbabwe, Mozambique, Zambia, Malawi", "Africa/Maputo"},
+    {"Namibia, Windhoek", "Africa/Windhoek"},
+    {"Kenya, Nairobi", "Africa/Nairobi"},
+    {"Nigeria, Lagos", "Africa/Lagos"},
+    {"Ghana, Accra", "Africa/Accra"},
+    {"Egypt, Cairo", "Africa/Cairo"},
+    {"Morocco, Casablanca", "Africa/Casablanca"},
+    {"UK, London", "Europe/London"},
+    {"Ireland, Dublin", "Europe/Dublin"},
+    {"Portugal, Lisbon", "Europe/Lisbon"},
+    {"Netherlands, Amsterdam", "Europe/Amsterdam"},
+    {"Germany, Berlin", "Europe/Berlin"},
+    {"France, Paris", "Europe/Paris"},
+    {"Spain, Madrid", "Europe/Madrid"},
+    {"Italy, Rome", "Europe/Rome"},
+    {"Greece, Athens", "Europe/Athens"},
+    {"Turkey, Istanbul", "Europe/Istanbul"},
+    {"Russia, Moscow", "Europe/Moscow"},
+    {"United Arab Emirates, Dubai", "Asia/Dubai"},
+    {"Pakistan, Karachi", "Asia/Karachi"},
+    {"India", "Asia/Kolkata"},
+    {"Bangladesh, Dhaka", "Asia/Dhaka"},
+    {"Thailand, Bangkok", "Asia/Bangkok"},
+    {"Singapore", "Asia/Singapore"},
+    {"Hong Kong", "Asia/Hong_Kong"},
+    {"China, Shanghai", "Asia/Shanghai"},
+    {"Japan, Tokyo", "Asia/Tokyo"},
+    {"South Korea, Seoul", "Asia/Seoul"},
+    {"Australia, Perth", "Australia/Perth"},
+    {"Australia, Adelaide", "Australia/Adelaide"},
+    {"Australia, Brisbane", "Australia/Brisbane"},
+    {"Australia, Sydney and Melbourne", "Australia/Sydney"},
+    {"New Zealand, Auckland", "Pacific/Auckland"},
+    {"US, Hawaii", "Pacific/Honolulu"},
+    {"US, Alaska", "America/Anchorage"},
+    {"US and Canada, Pacific", "America/Los_Angeles"},
+    {"US and Canada, Mountain", "America/Denver"},
+    {"US, Arizona", "America/Phoenix"},
+    {"US and Canada, Central", "America/Chicago"},
+    {"US and Canada, Eastern", "America/New_York"},
+    {"Canada, Atlantic", "America/Halifax"},
+    {"Canada, Newfoundland", "America/St_Johns"},
+    {"Mexico City", "America/Mexico_City"},
+    {"Colombia, Bogota", "America/Bogota"},
+    {"Peru, Lima", "America/Lima"},
+    {"Brazil, Sao Paulo", "America/Sao_Paulo"},
+    {"Argentina, Buenos Aires", "America/Argentina/Buenos_Aires"},
+    {"UTC, no time zone", "UTC"},
+};
+enum { ZONE_COUNT = sizeof zones / sizeof *zones };
+
+static const char *zone_label(const char *zone) {
+    for (int i = 0; i < ZONE_COUNT; i++) if (!strcmp(zones[i].zone, zone)) return zones[i].label;
+    return zone;
+}
+
+/* Uses the chosen zone for local time, if the display's zone database has it. */
+static void apply_zone(void) {
+    char path[160];
+    snprintf(path, sizeof path, "/usr/share/zoneinfo/%s", settings.zone);
+    if (settings.zone[0] && (access(path, R_OK) == 0 || !strcmp(settings.zone, "UTC"))) setenv("TZ", settings.zone, 1);
+    else unsetenv("TZ");
+    tzset();
+}
+
+static void open_zone_choice(void) {
+    BrtRow rows[ZONE_COUNT];
+    size_t current = 0;
+    for (int i = 0; i < ZONE_COUNT; i++) {
+        rows[i].id = (uint32_t)i + 1;
+        rows[i].label = zones[i].label;
+        if (!strcmp(zones[i].zone, settings.zone)) current = (size_t)i;
+    }
+    bread_app_ask_choice(app, SCREEN_ZONE, rows, ZONE_COUNT, current);
 }
 
 static int save_calendar(void) {
@@ -667,6 +757,7 @@ static void handle_week_input(const BrtInput *in) {
             toast(settings.clock24 ? "24 hour times" : "12 hour times");
             break;
         case 'r': start_fetch(1); break;
+        case 'z': open_zone_choice(); break;
         case 'h': case '?': bread_app_document(app, SCREEN_HELP, help_text); break;
         case ' ': break;
         default: bread_app_feedback(app, FEEDBACK_INVALID); break;
@@ -730,6 +821,17 @@ static void handle_event(const BreadEvent *e) {
                 refresh_day(0);
                 toast("Deleted");
             }
+        } else if (e->screen == SCREEN_ZONE && e->row >= 1 && e->row <= ZONE_COUNT) {
+            snprintf(settings.zone, sizeof settings.zone, "%s", zones[e->row - 1].zone);
+            settings.zone_asked = 1;
+            save_settings();
+            apply_zone();
+            today = cal_today();
+            load_feeds();
+            refresh_day(0);
+            char text[96];
+            snprintf(text, sizeof text, "Time zone: %s", zones[e->row - 1].label);
+            toast(text);
         } else if (e->screen == SCREEN_GOTO && e->value == 1) {
             goto_answered();
         }
@@ -800,6 +902,8 @@ int main(int argc, char **argv) {
     if (cal_load(&cal, cal_path) < 0)
         fprintf(stderr, "braille calendar: reading %s failed: %s\n", cal_path, strerror(errno));
     load_settings();
+    apply_zone();
+    fprintf(stderr, "braille calendar: time zone %s\n", settings.zone[0] ? zone_label(settings.zone) : "not chosen (UTC)");
 
     cells = bread_app_cells();
     if (cells != 20 && cells != 40) return 4;
@@ -815,6 +919,13 @@ int main(int argc, char **argv) {
     log_move_keys();
     /* The outside calendars as last downloaded, at once; then a fresh download. */
     load_sources();
+    if (source_count && !settings.zone[0] && !settings.zone_asked) {
+        /* Outside calendars need the time zone, which Linux here doesn't know: ask once. */
+        settings.zone_asked = 1;
+        save_settings();
+        open_zone_choice();   /* under the message, which shows first */
+        bread_app_message(app, SCREEN_MESSAGE, "Choose your time zone, for your outside calendars. Press z later to change it.", 0, 0);
+    }
     load_feeds();
     start_fetch(0);
     while (!stopping) {

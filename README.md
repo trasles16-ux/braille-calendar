@@ -49,6 +49,7 @@ week, and the routing keys past cell 20 do nothing.
 - `g`: go to a date, such as `december 25`, `friday`, `f2w` or `next month`.
 - `s`: summary of the week (which days have appointments).
 - `r`: update the outside calendars now.
+- `z`: choose your time zone, used for the outside calendars' times.
 - `d`: dates or weekday names.
 - `m`: start weeks on Monday or on Sunday.
 - `c`: 12-hour or 24-hour times.
@@ -106,6 +107,11 @@ open, and when you press `r`. The last copy is kept, so they're still there
 without Wi-Fi. Repeating appointments, deleted or moved occurrences, all-day
 and multi-day events and time zones are all handled.
 
+The display's Linux runs on UTC (the firmware keeps the time zone you set to
+itself), so the calendar asks for your time zone the first time it finds
+outside calendars, from a list of common ones. Press `z` to change it. It uses
+the display's own time zone database, so daylight saving is right too.
+
 ### Getting the links
 
 Each link is private: anyone who has it can read that calendar. Keep it like a
@@ -162,8 +168,8 @@ for installing a version by hand.
    display's address in place of `READER_IP`, and the file's real name:
 
 ```
-scp -O braille-calendar_0.5.0-1_armv7-3.2.ipk root@READER_IP:/tmp/
-ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.5.0-1_armv7-3.2.ipk
+scp -O braille-calendar_0.5.1-1_armv7-3.2.ipk root@READER_IP:/tmp/
+ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.5.1-1_armv7-3.2.ipk
 ssh root@READER_IP /sbin/reboot
 ```
 
@@ -178,7 +184,7 @@ If `scp` fails, copy it over SSH instead (on Windows, in Command Prompt, not
 PowerShell):
 
 ```
-ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.5.0-1_armv7-3.2.ipk
+ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.5.1-1_armv7-3.2.ipk
 ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar.ipk
 ```
 
