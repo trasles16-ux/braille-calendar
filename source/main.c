@@ -55,7 +55,7 @@ static Calendar cal;
 static Calendar ext;               /* the outside calendars' appointments, read only */
 static char source_labels[SOURCES_MAX + 1][64], source_urls[SOURCES_MAX + 1][1024];
 static int source_count;
-static char feeds_dir[PATH_MAX];
+static char feeds_dir[PATH_MAX - 64];   /* room for "/xxxxxxxx.ics.tmp" after it */
 static pid_t fetch_pid;           /* the download running, or 0 */
 static int fetch_manual;          /* started with r: say how it went */
 static time_t last_fetch;
