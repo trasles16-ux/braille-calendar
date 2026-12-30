@@ -141,7 +141,10 @@ static void load_settings(void) {
         else if (sscanf(line, "zone_asked=%d", &value) == 1) settings.zone_asked = !!value;
         else if (!strncmp(line, "timezone=", 9)) {
             line[strcspn(line, "\r\n")] = 0;
-            snprintf(settings.zone, sizeof settings.zone, "%s", line + 9);
+            size_t n = strlen(line + 9);
+            if (n >= sizeof settings.zone) n = sizeof settings.zone - 1;
+            memcpy(settings.zone, line + 9, n);
+            settings.zone[n] = 0;
         }
     }
     fclose(f);
