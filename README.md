@@ -146,7 +146,26 @@ ssh root@READER_IP "mkdir -p /opt/etc/braille-calendar && umask 077 && cat > /op
 ```
 
 Then press `r` in the calendar. The file is kept where only the system can read
-it, and run the same command again to change it.
+it, and run the same command again to change it. On a Mac or Linux computer, the
+same command works in Terminal.
+
+The first time it finds outside calendars, the calendar asks for your time zone
+(press `z` to change it later).
+
+### Public holidays
+
+Google publishes each country's public holidays as a calendar anyone can use.
+Add it as one more line in the same file, for example for South Africa:
+
+```
+Public holidays: https://calendar.google.com/calendar/ical/en.sa%23holiday%40group.v.calendar.google.com/public/basic.ics
+```
+
+For another country, change `en.sa` in the link: `en.usa` (United States),
+`en.uk` (United Kingdom), `en.irish`, `en.canadian`, `en.australian`,
+`en.new_zealand`, `en.indian`, `en.german`, `en.french` or `en.zw`
+(Zimbabwe). The holidays show as all-day appointments. Google includes some
+observances that aren't days off, such as Mother's Day.
 
 ## Installing
 
