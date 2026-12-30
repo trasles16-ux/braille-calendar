@@ -48,6 +48,7 @@ week, and the routing keys past cell 20 do nothing.
 - `n`: new appointment on the selected day.
 - `g`: go to a date, such as `december 25`, `friday`, `f2w` or `next month`.
 - `s`: summary of the week (which days have appointments).
+- `r`: update the outside calendars now.
 - `d`: dates or weekday names.
 - `m`: start weeks on Monday or on Sunday.
 - `c`: 12-hour or 24-hour times.
@@ -92,6 +93,55 @@ In go to date (`g`), you can also move forward or back from the selected day:
 months (`+3d` and `-1m` work too). Or type it out: `in 3 days`, `2 weeks ago`,
 `next month`, `last year`.
 
+## Outside calendars: Outlook, Google and others
+
+Braille Calendar can show the appointments from your Outlook and Google
+calendars, or any calendar that publishes an iCal (`.ics`) link. They appear
+in the week and day views with the calendar's name in brackets, such as
+`10:00 am Board meeting (Work)`, and count for dot 7. They are read only:
+press Enter on one to read its details, and change it in Outlook or Google.
+
+They update over Wi-Fi when the calendar opens, every half hour while it's
+open, and when you press `r`. The last copy is kept, so they're still there
+without Wi-Fi. Repeating appointments, deleted or moved occurrences, all-day
+and multi-day events and time zones are all handled.
+
+### Getting the links
+
+Each link is private: anyone who has it can read that calendar. Keep it like a
+password, and if it leaks, reset it where you got it.
+
+- **Outlook:** on outlook.com (a personal account) or outlook.office.com (work
+  or school), open Settings, Calendar, Shared calendars. Under Publish a
+  calendar, choose the calendar and **Can view all details**, then Publish, and
+  copy the **ICS** link. A work account's organisation may have switched this
+  off.
+- **Google:** on calendar.google.com, open Settings, choose the calendar under
+  Settings for my calendars, and under **Integrate calendar** copy the **Secret
+  address in iCal format** (not the public address). Only the calendar's owner
+  sees it.
+
+### Putting them on the display
+
+Make a text file with one calendar per line: a name, a colon, then the link.
+The name is what the calendar shows in brackets. Lines without a link are
+ignored.
+
+```
+Work: https://outlook.office365.com/owa/calendar/.../calendar.ics
+Family: https://calendar.google.com/calendar/ical/.../basic.ics
+```
+
+Copy it to the display over SSH. On Windows, in Command Prompt (not
+PowerShell), from the folder with the file:
+
+```
+ssh root@READER_IP "mkdir -p /opt/etc/braille-calendar && umask 077 && cat > /opt/etc/braille-calendar/calendars.txt" < calendars.txt
+```
+
+Then press `r` in the calendar. The file is kept where only the system can read
+it, and run the same command again to change it.
+
 ## Installing
 
 You need [Leaven](https://git.librebraille.org/LibreBraille/leaven) on the display.
@@ -112,8 +162,8 @@ for installing a version by hand.
    display's address in place of `READER_IP`, and the file's real name:
 
 ```
-scp -O braille-calendar_0.4.0-1_armv7-3.2.ipk root@READER_IP:/tmp/
-ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.4.0-1_armv7-3.2.ipk
+scp -O braille-calendar_0.5.0-1_armv7-3.2.ipk root@READER_IP:/tmp/
+ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.5.0-1_armv7-3.2.ipk
 ssh root@READER_IP /sbin/reboot
 ```
 
@@ -128,7 +178,7 @@ If `scp` fails, copy it over SSH instead (on Windows, in Command Prompt, not
 PowerShell):
 
 ```
-ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.4.0-1_armv7-3.2.ipk
+ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.5.0-1_armv7-3.2.ipk
 ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar.ipk
 ```
 
@@ -142,6 +192,9 @@ To remove it: `ssh root@READER_IP /opt/bin/opkg remove braille-calendar`, then r
 date, time (`-` for all day), title and note, separated by tabs. It is a
 plain text file, so you can back it up or edit it over SSH. Removing the
 package leaves it in place. A factory reset erases it.
+
+The outside calendars' links are in `/opt/etc/braille-calendar/calendars.txt`,
+and their last downloads in `/opt/var/lib/braille-calendar/feeds/`.
 
 Errors go to `/tmp/braille-calendar.log`.
 
@@ -160,14 +213,17 @@ Host tests for the calendar logic need no ARM tools:
 
 ```
 cc -std=gnu11 -Wall -Wextra -Isource tests/test_calendar.c source/calendar.c -o test && ./test
+cc -std=gnu11 -Wall -Wextra -Isource tests/test_ics.c source/ics.c source/calendar.c -o test_ics && ./test_ics
 ```
 
 ## Files
 
 - `source/calendar.c`, `calendar.h`: dates, time parsing, storage and the week line, with no SDK
   dependency.
-- `source/main.c`: the display, keys and screens, using the Bread SDK.
-- `tests/test_calendar.c`: host tests.
+- `source/ics.c`, `ics.h`: reads iCalendar files (Outlook, Google), with repeating appointments
+  and time zones, with no SDK dependency.
+- `source/main.c`: the display, keys and screens, using the Bread SDK, and the downloads.
+- `tests/test_calendar.c`, `tests/test_ics.c`: host tests.
 - `build.sh`: cross-compiles against the Bread SDK.
 - `package.yaml`: breadpkg recipe; registers the main-menu entry.
 

@@ -25,7 +25,7 @@ armflags='-mcpu=cortex-a5 -mfpu=vfpv3-d16 -mfloat-abi=hard -fno-tree-vectorize -
 wrap='-Wl,--wrap=dlopen,--wrap=dlsym,--wrap=dlclose,--wrap=dlerror,--wrap=dladdr,--wrap=dladdr1'
 arm-linux-gnueabihf-gcc $cflags $armflags \
     -I"$here/source" -I"$sdk/runtime/source" -no-pie \
-    "$here/source/main.c" "$here/source/calendar.c" "$sdk/build/glibc-compat.c" \
+    "$here/source/main.c" "$here/source/calendar.c" "$here/source/ics.c" "$sdk/build/glibc-compat.c" \
     -Wl,--wrap=__libc_start_main $wrap -L"$sdk/dist" -lbread-app \
     -Wl,--enable-new-dtags,-rpath,/opt/lib/bread-app-runtime \
     -L"$sdk/dist/obj/imports" -Wl,--no-as-needed -l:libdl.so.2 -Wl,--as-needed \

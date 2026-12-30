@@ -50,6 +50,7 @@ typedef struct {
     int minute;                /* 0..1439, or ALL_DAY */
     char title[TITLE_MAX];
     char note[NOTE_MAX];
+    uint8_t source;            /* 0: your own; 1..: an outside calendar (read only), not saved */
 } Appointment;
 
 typedef struct {
@@ -69,6 +70,11 @@ uint32_t cal_add(Calendar *, long day, int minute, const char *title, const char
 /* Replaces fields of an existing appointment and re-sorts. 0, or -1 if ID is unknown. */
 int cal_update(Calendar *, uint32_t id, long day, int minute, const char *title, const char *note);
 int cal_remove(Calendar *, uint32_t id);
+/* Adds without sorting, for many at once (cal_sort after). The new id, or 0. */
+uint32_t cal_append(Calendar *, long day, int minute, const char *title, const char *note, uint8_t source);
+void cal_sort(Calendar *);
+/* Empties the list, keeping its memory. */
+void cal_clear(Calendar *);
 Appointment *cal_find(Calendar *, uint32_t id);
 size_t cal_count_on(const Calendar *, long day);
 /* Fills OUT with up to MAX pointers to DAY's appointments in time order (all-day first);
@@ -79,11 +85,12 @@ size_t cal_list_day(Calendar *, long day, Appointment **out, size_t max);
 /* TEXT gets WEEK_CELLS characters + NUL: "29 30  1  2  3  4  5" (dates) or
  * "su mo tu we th fr sa" (names). DOTS gets WEEK_CELLS bytes to add on top:
  * dot 7 (0x40) under a day with appointments, dot 8 (0x80) under today. */
-void cal_week_line(const Calendar *, long week_start, long today, int show_names,
+/* EXTRA (may be NULL): outside calendars, counted with CAL. */
+void cal_week_line(const Calendar *, const Calendar *extra, long week_start, long today, int show_names,
                    char text[WEEK_CELLS + 1], uint8_t dots[WEEK_CELLS]);
 /* The day a routing key on display cell CELL means, 0..6, or -1 past the week. */
 int cal_route_to_day(unsigned cell);
 /* Speech for the week line: dates covered and which days have appointments. */
-void cal_week_speech(const Calendar *, long week_start, long today, char *out, size_t size);
+void cal_week_speech(const Calendar *, const Calendar *extra, long week_start, long today, char *out, size_t size);
 
 #endif

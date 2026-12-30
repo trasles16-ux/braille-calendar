@@ -400,6 +400,21 @@ uint32_t cal_add(Calendar *cal, long day, int minute, const char *title, const c
     return id;
 }
 
+uint32_t cal_append(Calendar *cal, long day, int minute, const char *title, const char *note, uint8_t source) {
+    Appointment *a = append(cal);
+    if (!a) return 0;
+    a->day = day;
+    a->minute = minute;
+    a->source = source;
+    copy_clean(a->title, sizeof a->title, title);
+    copy_clean(a->note, sizeof a->note, note);
+    return a->id;
+}
+
+void cal_sort(Calendar *cal) { sort(cal); }
+
+void cal_clear(Calendar *cal) { cal->count = 0; }
+
 Appointment *cal_find(Calendar *cal, uint32_t id) {
     for (size_t i = 0; i < cal->count; i++)
         if (cal->items[i].id == id) return &cal->items[i];
@@ -507,7 +522,7 @@ int cal_save(const Calendar *cal, const char *path) {
 
 /* ---------------------------------------------------------------- week line */
 
-void cal_week_line(const Calendar *cal, long week_start, long today, int show_names,
+void cal_week_line(const Calendar *cal, const Calendar *extra, long week_start, long today, int show_names,
                    char text[WEEK_CELLS + 1], uint8_t dots[WEEK_CELLS]) {
     memset(text, ' ', WEEK_CELLS);
     text[WEEK_CELLS] = 0;
@@ -519,7 +534,8 @@ void cal_week_line(const Calendar *cal, long week_start, long today, int show_na
         else snprintf(slot, sizeof slot, "%2d", cal_civil_from_days(day).day);
         text[3 * i] = slot[0];
         text[3 * i + 1] = slot[1];
-        uint8_t mark = (cal_count_on(cal, day) ? 0x40 : 0) | (day == today ? 0x80 : 0);
+        size_t any = cal_count_on(cal, day) + (extra ? cal_count_on(extra, day) : 0);
+        uint8_t mark = (any ? 0x40 : 0) | (day == today ? 0x80 : 0);
         dots[3 * i] |= mark;
         dots[3 * i + 1] |= mark;
     }
@@ -529,7 +545,7 @@ int cal_route_to_day(unsigned cell) {
     return cell < WEEK_CELLS ? (int)(cell / 3) : -1;
 }
 
-void cal_week_speech(const Calendar *cal, long week_start, long today, char *out, size_t size) {
+void cal_week_speech(const Calendar *cal, const Calendar *extra, long week_start, long today, char *out, size_t size) {
     CivilDate a = cal_civil_from_days(week_start), b = cal_civil_from_days(week_start + 6);
     size_t n = 0;
 #define ADD(...) do { if (n < size) { int w = snprintf(out + n, size - n, __VA_ARGS__); if (w > 0) n += (size_t)w; } } while (0)
@@ -544,7 +560,7 @@ void cal_week_speech(const Calendar *cal, long week_start, long today, char *out
         ADD(" Today is %s.", cal_weekday_names[cal_weekday(today)]);
     int any = 0;
     for (int i = 0; i < 7; i++) {
-        size_t count = cal_count_on(cal, week_start + i);
+        size_t count = cal_count_on(cal, week_start + i) + (extra ? cal_count_on(extra, week_start + i) : 0);
         if (!count) continue;
         ADD("%s %s %zu", any ? "," : " Appointments:", cal_weekday_names[cal_weekday(week_start + i)], count);
         any = 1;

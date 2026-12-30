@@ -15,6 +15,7 @@
 #define _DEFAULT_SOURCE   /* not _GNU_SOURCE: it binds sscanf/strtol to glibc 2.38 symbols the reader lacks */
 #include "app.h"
 #include "calendar.h"
+#include "ics.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -24,6 +25,8 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define APP_NAME "braille calendar"
@@ -31,11 +34,15 @@
 #define DEFAULT_DIR "/opt/var/lib/braille-calendar"
 #define LOCK_PATH "/tmp/braille-calendar.lock"
 #define LOG_PATH "/tmp/braille-calendar.log"
+/* Outside calendars: "Label: https://..." lines, copied here from a computer. Only root reads it. */
+#define SOURCES_PATH "/opt/etc/braille-calendar/calendars.txt"
+#define SOURCES_MAX 32
+#define REFRESH_SECONDS (30 * 60)
 
 enum { SCREEN_DAY = 10, SCREEN_FORM_A = 20, SCREEN_FORM_B = 21, SCREEN_APPT_MENU = 30,
        SCREEN_CONFIRM_DELETE = 31, SCREEN_MESSAGE = 40, SCREEN_DETAILS = 41, SCREEN_HELP = 50,
        SCREEN_GOTO = 60 };
-enum { ROW_HEADER = 1, ROW_NEW = 2, ROW_APPT = 1000 };
+enum { ROW_HEADER = 1, ROW_NEW = 2, ROW_APPT = 1000, ROW_EXT = 0x40000000 };   /* + an id */
 enum { FIELD_TITLE = 1, FIELD_TIME = 2, FIELD_DATE = 3, FIELD_NOTE = 4 };
 enum { MENU_EDIT = 1, MENU_DELETE = 2, MENU_DETAILS = 3 };
 enum { FEEDBACK_ERROR = 6, FEEDBACK_INVALID = 8 };
@@ -45,6 +52,13 @@ static volatile sig_atomic_t stopping;
 static BreadApp *app;
 static int cells;
 static Calendar cal;
+static Calendar ext;               /* the outside calendars' appointments, read only */
+static char source_labels[SOURCES_MAX + 1][64], source_urls[SOURCES_MAX + 1][1024];
+static int source_count;
+static char feeds_dir[PATH_MAX];
+static pid_t fetch_pid;           /* the download running, or 0 */
+static int fetch_manual;          /* started with r: say how it went */
+static time_t last_fetch;
 static char cal_path[PATH_MAX], settings_path[PATH_MAX];
 
 static struct { int monday_first, clock24, show_names; } settings;
@@ -78,6 +92,7 @@ static const char help_text[] =
     "n: New appointment on the selected day.\n"
     "g: Go to a date.\n"
     "s: Summary of the week.\n"
+    "r: Update the outside calendars now.\n"
     "d: Switch between dates and weekday names (su mo tu we th fr sa).\n"
     "m: Start weeks on monday or on sunday.\n"
     "c: Switch between 12 and 24 hour times.\n"
@@ -86,6 +101,11 @@ static const char help_text[] =
     "Day view. A list of the day's appointments in time order, then new appointment. Press enter "
     "on new appointment to add one. Press enter or the menu key on an appointment to edit it, "
     "delete it or read its details. Exit returns to the week.\n\n"
+    "Outside calendars. Appointments from Outlook, Google and other calendars show with the "
+    "calendar's name in brackets, and count for dot 7. They are read only: press enter on one to "
+    "read it, and change it in that calendar. They update when the calendar opens, every half "
+    "hour, and when you press r, over Wi-Fi; the last copy is kept for when there is none. To add "
+    "calendars, copy a file of lines such as Work: https://... to the display, as the README says.\n\n"
     "Typing. Times, dates and everything else are typed in your own braille, contracted or not. "
     "Only the week line is in computer braille, so that 7 days fit.\n"
     "Times: 9:30 am, 930p, 2pm, 14:30, noon. Leave the time blank for an all day appointment.\n"
@@ -139,6 +159,142 @@ static int save_calendar(void) {
     return -1;
 }
 
+/* ---------------------------------------------------------------- outside calendars */
+
+static void refresh_day(uint32_t focus_id);
+
+static const char *source_label(uint8_t source) {
+    return source >= 1 && source <= source_count ? source_labels[source] : "outside calendar";
+}
+
+/* Reads SOURCES_PATH: each line "Label: https://...", in the order given (other lines are skipped).
+ * The label is what comes before the link, without its colon. */
+static void load_sources(void) {
+    source_count = 0;
+    FILE *f = fopen(SOURCES_PATH, "r");
+    if (!f) return;
+    char line[1200];
+    while (source_count < SOURCES_MAX && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *url = strstr(line, "https://");
+        if (!url) url = strstr(line, "http://");
+        if (!url) continue;
+        char *end = url + strcspn(url, " \t");
+        *end = 0;
+        size_t n = (size_t)(url - line);
+        while (n && (line[n - 1] == ' ' || line[n - 1] == ':' || line[n - 1] == '\t')) n--;
+        int i = ++source_count;
+        snprintf(source_urls[i], sizeof source_urls[i], "%s", url);
+        if (n >= sizeof source_labels[i]) n = sizeof source_labels[i] - 1;
+        memcpy(source_labels[i], line, n);
+        source_labels[i][n] = 0;
+        if (!n) snprintf(source_labels[i], sizeof source_labels[i], "calendar %d", i);
+    }
+    fclose(f);
+}
+
+/* Where source I's last download is kept: named by a hash of its link, so the order can change. */
+static void feed_path(int i, char *out, size_t size, const char *suffix) {
+    uint32_t h = 2166136261u;
+    for (const char *p = source_urls[i]; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+    snprintf(out, size, "%s/%08x.ics%s", feeds_dir, (unsigned)h, suffix);
+}
+
+/* Reads every downloaded calendar into EXT, from 90 days back to 400 ahead. */
+static void load_feeds(void) {
+    cal_clear(&ext);
+    for (int i = 1; i <= source_count; i++) {
+        char path[PATH_MAX];
+        feed_path(i, path, sizeof path, "");
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        fseek(f, 0, SEEK_END);
+        long size = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        char *buf = size > 0 && size < (16L << 20) ? malloc((size_t)size + 1) : NULL;
+        size_t got = buf ? fread(buf, 1, (size_t)size, f) : 0;
+        fclose(f);
+        if (buf) {
+            if (ics_load(&ext, buf, got, (uint8_t)i, today - 90, today + 400) < 0)
+                fprintf(stderr, "braille calendar: %s is not a calendar\n", source_labels[i]);
+            free(buf);
+        }
+    }
+    cal_sort(&ext);
+}
+
+/* The downloads run in a shell script, so the child does nothing but exec it (a forked child of a
+ * threaded program must not touch files or memory before exec). Arguments come in threes: the
+ * temporary file, the final file and the link. A download is kept only if it is a calendar. Uses
+ * Leaven's /opt/bin/wget, which handles https (the firmware's busybox wget doesn't), else curl.
+ * Exits with the number that failed. */
+static const char fetch_script[] =
+    "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/bin; failed=0\n"
+    "while [ $# -ge 3 ]; do\n"
+    "  tmp=$1; final=$2; url=$3; shift 3; rm -f \"$tmp\"\n"
+    "  if [ -x /opt/bin/wget ]; then /opt/bin/wget -q -T 60 -t 2 -O \"$tmp\" \"$url\"\n"
+    "  elif [ -x /opt/bin/curl ]; then /opt/bin/curl -sfL --max-time 60 -o \"$tmp\" \"$url\"\n"
+    "  elif command -v curl >/dev/null; then curl -sfL --max-time 60 -o \"$tmp\" \"$url\"\n"
+    "  else wget -q -T 60 -t 2 -O \"$tmp\" \"$url\"; fi\n"
+    "  if [ $? -eq 0 ] && [ \"$(head -c 15 \"$tmp\" 2>/dev/null)\" = BEGIN:VCALENDAR ]; then mv -f \"$tmp\" \"$final\"\n"
+    "  else rm -f \"$tmp\"; failed=$((failed + 1)); fi\n"
+    "done\n"
+    "exit $failed\n";
+
+/* Starts downloading every calendar, in the background, so the display stays responsive. */
+static void start_fetch(int manual) {
+    static char tmp[SOURCES_MAX + 1][PATH_MAX], final[SOURCES_MAX + 1][PATH_MAX];
+    static char *argv[4 + 3 * SOURCES_MAX + 1];
+    if (fetch_pid) { if (manual) bread_app_toast(app, "Already updating", 0, 0); return; }
+    load_sources();
+    last_fetch = time(NULL);
+    if (!source_count) {
+        if (manual) bread_app_message(app, SCREEN_MESSAGE, "No outside calendars. See the help.", 0, 0);
+        return;
+    }
+    mkdir(feeds_dir, 0700);
+    size_t n = 0;
+    argv[n++] = "sh";
+    argv[n++] = "-c";
+    argv[n++] = (char *)fetch_script;
+    argv[n++] = "fetch";             /* $0 */
+    for (int i = 1; i <= source_count; i++) {
+        feed_path(i, tmp[i], sizeof tmp[i], ".tmp");
+        feed_path(i, final[i], sizeof final[i], "");
+        argv[n++] = tmp[i];
+        argv[n++] = final[i];
+        argv[n++] = source_urls[i];
+    }
+    argv[n] = NULL;
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        execv("/bin/sh", argv);
+        _exit(127);
+    }
+    fetch_pid = pid;
+    fetch_manual = manual;
+    if (manual) bread_app_toast(app, "Updating calendars", 0, 0);
+}
+
+/* Called each turn: when the download finishes, reads the calendars again. */
+static void check_fetch(void) {
+    if (!fetch_pid) return;
+    int status;
+    if (waitpid(fetch_pid, &status, WNOHANG) != fetch_pid) return;
+    fetch_pid = 0;
+    int failed = WIFEXITED(status) ? WEXITSTATUS(status) : source_count;
+    if (failed) fprintf(stderr, "braille calendar: %d outside calendar(s) did not download\n", failed);
+    load_feeds();
+    refresh_day(0);
+    if (fetch_manual) {
+        char text[96];
+        if (failed) snprintf(text, sizeof text, "%d of %d calendars could not be updated", failed, source_count);
+        else snprintf(text, sizeof text, "Calendars updated");
+        bread_app_toast(app, text, failed ? FEEDBACK_ERROR : 0, 0);
+    }
+}
+
 /* ---------------------------------------------------------------- day view */
 
 static void free_day_labels(void) {
@@ -162,14 +318,24 @@ static char *label_dup(const char *fmt, const char *a, const char *b) {
 }
 
 /* Rebuilds the day list. FOCUS_ID, when not 0, puts the cursor on that appointment. */
+/* Orders a day's appointments, own and outside together: all-day first, then by time. */
+static int by_time(const void *a, const void *b) {
+    const Appointment *x = *(Appointment *const *)a, *y = *(Appointment *const *)b;
+    if (x->minute != y->minute) return x->minute < y->minute ? -1 : 1;
+    return x->source < y->source ? -1 : x->source > y->source;
+}
+
 static void refresh_day(uint32_t focus_id) {
     if (!day_open) return;
-    size_t total = cal_list_day(&cal, open_day, NULL, 0);
+    size_t own = cal_list_day(&cal, open_day, NULL, 0), outside = cal_list_day(&ext, open_day, NULL, 0);
+    size_t total = own + outside;
     Appointment **list = calloc(total ? total : 1, sizeof *list);
     BrtRow *rows = calloc(total + 2, sizeof *rows);
     char **labels = calloc(total + 2, sizeof *labels);
     if (!list || !rows || !labels) { free(list); free(rows); free(labels); return; }
-    cal_list_day(&cal, open_day, list, total);
+    cal_list_day(&cal, open_day, list, own);
+    cal_list_day(&ext, open_day, list + own, outside);
+    qsort(list, total, sizeof *list, by_time);
 
     char date[64], header[128];
     cal_format_date_long(open_day, date, sizeof date);
@@ -184,9 +350,18 @@ static void refresh_day(uint32_t focus_id) {
     for (size_t i = 0; i < total; i++) {
         char when[32];
         cal_format_time(list[i]->minute, settings.clock24, when, sizeof when);
-        labels[n] = label_dup("%s %s", when, list[i]->title[0] ? list[i]->title : "untitled");
+        const char *title = list[i]->title[0] ? list[i]->title : "untitled";
+        if (list[i]->source) {
+            /* "10:00 am Board meeting (DBSA outlook)" */
+            char named[TITLE_MAX + 96];
+            snprintf(named, sizeof named, "%s (%s)", title, source_label(list[i]->source));
+            labels[n] = label_dup("%s %s", when, named);
+            rows[n].id = ROW_EXT + list[i]->id;
+        } else {
+            labels[n] = label_dup("%s %s", when, title);
+            rows[n].id = ROW_APPT + list[i]->id;
+        }
         cap_first(labels[n]);
-        rows[n].id = ROW_APPT + list[i]->id;
         rows[n].label = labels[n] ? labels[n] : "";
         if (list[i]->id == focus_id) focus_index = n;
         n++;
@@ -336,6 +511,21 @@ static void show_details(uint32_t id) {
     bread_app_document(app, SCREEN_DETAILS, text);
 }
 
+/* An outside calendar's appointment: its details, read only. */
+static void show_outside(uint32_t id) {
+    Appointment *a = cal_find(&ext, id);
+    if (!a) return;
+    char date[64], when[32], text[TITLE_MAX + NOTE_MAX + 320];
+    cal_format_date_long(a->day, date, sizeof date);
+    cal_format_time(a->minute, settings.clock24, when, sizeof when);
+    cap_first(date);
+    cap_first(when);
+    snprintf(text, sizeof text, "%s\n%s\n%s\n%s%sFrom %s. Read only: change it in that calendar.",
+             a->title[0] ? a->title : "Untitled", date, when, a->note, a->note[0] ? "\n" : "",
+             source_label(a->source));
+    bread_app_document(app, SCREEN_DETAILS, text);
+}
+
 static void appt_menu_answered(uint32_t choice) {
     Appointment *a = cal_find(&cal, menu_appt);
     if (!a) return;
@@ -356,7 +546,7 @@ static void toast(const char *text) { bread_app_toast(app, text, 0, 0); }
 
 static void show_week_summary(void) {
     char text[512];
-    cal_week_speech(&cal, week_start, today, text, sizeof text);
+    cal_week_speech(&cal, &ext, week_start, today, text, sizeof text);
     bread_app_message(app, SCREEN_MESSAGE, text, 0, 0);
 }
 
@@ -368,7 +558,7 @@ static void select_day(long day, int announce) {
     if (!announce) return;
     char date[64], text[128];
     cal_format_date_long(day, date, sizeof date);
-    size_t count = cal_count_on(&cal, day);
+    size_t count = cal_count_on(&cal, day) + cal_count_on(&ext, day);
     snprintf(text, sizeof text, "%s%s, %zu appointment%s", day == today ? "Today, " : "", date, count,
              count == 1 ? "" : "s");
     if (day != today && text[0] >= 'a' && text[0] <= 'z') text[0] = (char)(text[0] - 'a' + 'A');
@@ -476,6 +666,7 @@ static void handle_week_input(const BrtInput *in) {
             save_settings();
             toast(settings.clock24 ? "24 hour times" : "12 hour times");
             break;
+        case 'r': start_fetch(1); break;
         case 'h': case '?': bread_app_document(app, SCREEN_HELP, help_text); break;
         case ' ': break;
         default: bread_app_feedback(app, FEEDBACK_INVALID); break;
@@ -492,7 +683,7 @@ static void draw_week(void) {
         return;
     char line[WEEK_CELLS + 1], text[64], speech[512];
     uint8_t dots[64] = {0};
-    cal_week_line(&cal, week_start, today, settings.show_names, line, dots);
+    cal_week_line(&cal, &ext, week_start, today, settings.show_names, line, dots);
     if (cells >= 40) {
         /* A 40-cell display has room for the month and year after the week. */
         CivilDate mid = cal_civil_from_days(week_start + 3);
@@ -500,7 +691,7 @@ static void draw_week(void) {
     } else {
         snprintf(text, sizeof text, "%s", line);
     }
-    cal_week_speech(&cal, week_start, today, speech, sizeof speech);
+    cal_week_speech(&cal, &ext, week_start, today, speech, sizeof speech);
     BreadAppFrame frame = {
         .text = text, .speech_text = speech, .computer = 1,
         .context = (unsigned long)week_start, .dots = dots,
@@ -516,12 +707,14 @@ static void handle_event(const BreadEvent *e) {
     case BREAD_EVENT_ACTIVATED:
         if (e->screen != SCREEN_DAY) break;
         if (e->row == ROW_NEW) open_new_form(open_day);
+        else if (e->row >= ROW_EXT) show_outside(e->row - ROW_EXT);
         else if (e->row >= ROW_APPT) open_appt_menu(e->row - ROW_APPT);
         else bread_app_feedback(app, FEEDBACK_INVALID);
         break;
     case BREAD_EVENT_MENU:
         if (e->screen != SCREEN_DAY) break;
-        if (e->row >= ROW_APPT) open_appt_menu(e->row - ROW_APPT);
+        if (e->row >= ROW_EXT) show_outside(e->row - ROW_EXT);
+        else if (e->row >= ROW_APPT) open_appt_menu(e->row - ROW_APPT);
         else open_new_form(open_day);
         break;
     case BREAD_EVENT_ANSWERED:
@@ -560,6 +753,7 @@ static int close_app(void) {
         bread_app_poll(app, 10, &ignored);
     }
     cal_free(&cal);
+    cal_free(&ext);
     return 0;
 }
 
@@ -599,8 +793,10 @@ int main(int argc, char **argv) {
     if (!dir || !*dir) dir = DEFAULT_DIR;
     if (make_dirs(dir) < 0) fprintf(stderr, "braille calendar: cannot create %s: %s\n", dir, strerror(errno));
     snprintf(cal_path, sizeof cal_path, "%s/appointments.tsv", dir);
+    snprintf(feeds_dir, sizeof feeds_dir, "%s/feeds", dir);
     snprintf(settings_path, sizeof settings_path, "%s/settings", dir);
     cal_init(&cal);
+    cal_init(&ext);
     if (cal_load(&cal, cal_path) < 0)
         fprintf(stderr, "braille calendar: reading %s failed: %s\n", cal_path, strerror(errno));
     load_settings();
@@ -617,23 +813,32 @@ int main(int argc, char **argv) {
     today = cal_today();
     go_to_this_week();
     log_move_keys();
+    /* The outside calendars as last downloaded, at once; then a fresh download. */
+    load_sources();
+    load_feeds();
+    start_fetch(0);
     while (!stopping) {
         if (bread_app_surface(app, 1, BRT_CAN_BACK | BRT_RAW_TERMINAL) < 0) break;
         BrtInput in;
-        /* Wake at least once a minute so "today" moves on at midnight. */
-        int ready = bread_app_poll(app, 60000, &in);
+        /* Wake at least once a minute so "today" moves on at midnight, and every second while
+         * calendars download, to notice when they finish. */
+        int ready = bread_app_poll(app, fetch_pid ? 1000 : 60000, &in);
         if (ready < 0 || stopping) break;
         if (ready == 1 && in.kind != BRT_INPUT_STATE) handle_week_input(&in);
         BreadEvent e;
         while (bread_app_event(app, &e) == 1) handle_event(&e);
+        check_fetch();
         long now = cal_today();
         if (now != today) {
             int was_today = sel_day == today;   /* the selection follows today past midnight */
             today = now;
             if (was_today && !day_open) go_to_this_week();
+            load_feeds();                        /* the window of days moves on */
             refresh_day(0);
         }
+        if (time(NULL) - last_fetch >= REFRESH_SECONDS) start_fetch(0);
         draw_week();
     }
+    if (fetch_pid) { kill(fetch_pid, SIGTERM); waitpid(fetch_pid, NULL, 0); }
     return close_app();
 }

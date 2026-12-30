@@ -157,10 +157,10 @@ static void test_week_line(void) {
     cal_add(&cal, today, ALL_DAY, "party", "");
     char text[WEEK_CELLS + 1];
     uint8_t dots[WEEK_CELLS];
-    cal_week_line(&cal, sun, today, 0, text, dots);
+    cal_week_line(&cal, NULL, sun, today, 0, text, dots);
     CHECK(strlen(text) == WEEK_CELLS);
     CHECK_STR(text, "29 30  1  2  3  4  5");
-    cal_week_line(&cal, sun, today, 1, text, dots);
+    cal_week_line(&cal, NULL, sun, today, 1, text, dots);
     CHECK_STR(text, "su mo tu we th fr sa");
     /* Tuesday (slot 2, cells 6-7) has an appointment: dot 7. Saturday (slot 6, cells 18-19) is today
      * and has one: dots 7 and 8. Separators and other days carry nothing. */
@@ -175,9 +175,9 @@ static void test_week_line(void) {
     CHECK(cal_route_to_day(20) == -1 && cal_route_to_day(39) == -1);
 
     char speech[512];
-    cal_week_speech(&cal, sun, today, speech, sizeof speech);
+    cal_week_speech(&cal, NULL, sun, today, speech, sizeof speech);
     CHECK_STR(speech, "November 29 to december 5 2026. Today is saturday. Appointments: tuesday 1, saturday 1.");
-    cal_week_speech(&cal, D(2026, 12, 27), today, speech, sizeof speech);
+    cal_week_speech(&cal, NULL, D(2026, 12, 27), today, speech, sizeof speech);
     CHECK_STR(speech, "December 27 2026 to january 2 2027. No appointments.");
     cal_free(&cal);
 }
