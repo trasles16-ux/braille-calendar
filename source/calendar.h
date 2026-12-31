@@ -51,7 +51,22 @@ typedef struct {
     char title[TITLE_MAX];
     char note[NOTE_MAX];
     uint8_t source;            /* 0: your own; 1..: an outside calendar (read only), not saved */
+    /* Repeating (your own): REPEAT is a REPEAT_* kind, from DAY; it ends on UNTIL (0: never) or
+     * after COUNT times (0: no limit). EX: days left out (one deleted or changed on its own). */
+    uint8_t repeat;
+    long until;
+    int count;
+    uint8_t nex;
+    long ex[48];
+    uint32_t series;           /* in a list of occurrences: the id of the appointment it is of */
 } Appointment;
+
+enum { REPEAT_NEVER, REPEAT_DAILY, REPEAT_WEEKDAYS, REPEAT_WEEKLY, REPEAT_FORTNIGHTLY,
+       REPEAT_MONTHLY_DATE, REPEAT_MONTHLY_WEEKDAY, REPEAT_YEARLY, REPEAT_KINDS };
+/* "every week", "every month on the 2nd tuesday"... for DAY (the series' first). */
+void cal_repeat_text(int repeat, long day, char *out, size_t size);
+/* The iCalendar RRULE for a kind from DAY, such as "FREQ=MONTHLY;BYDAY=2TU"; "" for REPEAT_NEVER. */
+void cal_repeat_rule(int repeat, long day, char *out, size_t size);
 
 typedef struct {
     Appointment *items;
@@ -70,6 +85,10 @@ uint32_t cal_add(Calendar *, long day, int minute, const char *title, const char
 /* Replaces fields of an existing appointment and re-sorts. 0, or -1 if ID is unknown. */
 int cal_update(Calendar *, uint32_t id, long day, int minute, const char *title, const char *note);
 int cal_remove(Calendar *, uint32_t id);
+/* Sets how an appointment repeats. 0, or -1 if ID is unknown. */
+int cal_set_repeat(Calendar *, uint32_t id, int repeat, long until, int count);
+/* Leaves DAY out of a repeating appointment. 0, or -1 (unknown, or too many left out). */
+int cal_add_exdate(Calendar *, uint32_t id, long day);
 /* Adds without sorting, for many at once (cal_sort after). The new id, or 0. */
 uint32_t cal_append(Calendar *, long day, int minute, const char *title, const char *note, uint8_t source);
 void cal_sort(Calendar *);

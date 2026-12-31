@@ -40,10 +40,11 @@
 #define REFRESH_SECONDS (30 * 60)
 
 enum { SCREEN_DAY = 10, SCREEN_FORM_A = 20, SCREEN_FORM_B = 21, SCREEN_APPT_MENU = 30,
-       SCREEN_CONFIRM_DELETE = 31, SCREEN_MESSAGE = 40, SCREEN_DETAILS = 41, SCREEN_HELP = 50,
+       SCREEN_CONFIRM_DELETE = 31, SCREEN_SCOPE = 32, SCREEN_MESSAGE = 40, SCREEN_DETAILS = 41, SCREEN_HELP = 50,
        SCREEN_GOTO = 60, SCREEN_ZONE = 70 };
 enum { ROW_HEADER = 1, ROW_NEW = 2, ROW_APPT = 1000, ROW_EXT = 0x40000000 };   /* + an id */
-enum { FIELD_TITLE = 1, FIELD_TIME = 2, FIELD_DATE = 3, FIELD_NOTE = 4 };
+enum { FIELD_TITLE = 1, FIELD_TIME = 2, FIELD_DATE = 3, FIELD_NOTE = 4, FIELD_REPEAT = 5, FIELD_ENDS = 6 };
+enum { SCOPE_ONE = 1, SCOPE_ALL = 2 };
 enum { MENU_EDIT = 1, MENU_DELETE = 2, MENU_DETAILS = 3 };
 enum { FEEDBACK_ERROR = 6, FEEDBACK_INVALID = 8 };
 #define FIELD_BUFFER 2048
@@ -53,6 +54,8 @@ static BreadApp *app;
 static int cells;
 static Calendar cal;
 static Calendar ext;               /* the outside calendars' appointments, read only */
+static Calendar view;              /* your own as occurrences: repeating ones once per day */
+static long win_from, win_to;      /* the days VIEW and EXT hold */
 static char source_labels[SOURCES_MAX + 1][64], source_urls[SOURCES_MAX + 1][1024];
 static int source_count;
 static char feeds_dir[PATH_MAX - 64];   /* room for "/xxxxxxxx.ics.tmp" after it */
@@ -68,11 +71,18 @@ static int day_open;            /* SCREEN_DAY is on the stack */
 static long open_day;           /* the day it shows */
 static char **day_labels;       /* its row labels, kept until the next refresh */
 static size_t day_label_count;
-static uint32_t menu_appt;      /* the appointment the menu, delete question or details are about */
+/* The appointment the menu, delete question or details are about: its id in CAL (a whole series
+ * for a repeating one), and the day of the occurrence chosen. */
+static uint32_t menu_series;
+static long menu_day;
+static int menu_repeating, menu_action;   /* menu_action: MENU_EDIT or MENU_DELETE awaiting a scope */
+static uint32_t split_series;  /* the form changes one occurrence of this series: */
+static long split_day;         /* this day, left out of it when the form is saved */
 static uint32_t editing_id;     /* 0: the form makes a new appointment */
 static uint32_t form_screen;    /* the form now open, or 0 */
 
-typedef struct { char title[FIELD_BUFFER], time[FIELD_BUFFER], date[FIELD_BUFFER], note[FIELD_BUFFER]; } FormValues;
+typedef struct { char title[FIELD_BUFFER], time[FIELD_BUFFER], date[FIELD_BUFFER], note[FIELD_BUFFER],
+                 ends[FIELD_BUFFER]; int repeat; } FormValues;
 
 static const char help_text[] =
     /* Keys to type (t, n, g...) stay lowercase; the sentences after them start with a capital. */
@@ -101,7 +111,10 @@ static const char help_text[] =
     "Exit: Back to the main menu. The calendar keeps your place.\n\n"
     "Day view. A list of the day's appointments in time order, then new appointment. Press enter "
     "on new appointment to add one. Press enter or the menu key on an appointment to edit it, "
-    "delete it or read its details. Exit returns to the week.\n\n"
+    "delete it or read its details. Exit returns to the week.\n"
+    "Repeating appointments. In the form, choose how it repeats, and when it ends: leave Ends blank "
+    "for never, or type a date or a number of times. Editing or deleting one asks whether you mean "
+    "just this one or the whole series.\n\n"
     "Outside calendars. Appointments from Outlook, Google and other calendars show with the "
     "calendar's name in brackets, and count for dot 7. They are read only: press enter on one to "
     "read it, and change it in that calendar. They update when the calendar opens, every half "
@@ -245,8 +258,21 @@ static void open_zone_choice(void) {
     bread_app_ask_choice(app, SCREEN_ZONE, rows, ZONE_COUNT, current);
 }
 
+/* Your own appointments as occurrences on WIN_FROM..WIN_TO, for the week line and day view. */
+static void rebuild_view(void) {
+    cal_clear(&view);
+    ics_expand(&cal, &view, win_from, win_to);
+    cal_sort(&view);
+}
+
+/* Days from 90 before to 400 after AROUND and today. */
+static void set_window(long around) {
+    win_from = (around < today ? around : today) - 90;
+    win_to = (around > today ? around : today) + 400;
+}
+
 static int save_calendar(void) {
-    if (cal_save(&cal, cal_path) == 0) return 0;
+    if (cal_save(&cal, cal_path) == 0) { rebuild_view(); return 0; }
     fprintf(stderr, "braille calendar: saving %s failed: %s\n", cal_path, strerror(errno));
     bread_app_message(app, SCREEN_MESSAGE, "Could not save the calendar.", 0, FEEDBACK_ERROR);
     return -1;
@@ -308,7 +334,7 @@ static void load_feeds(void) {
         size_t got = buf ? fread(buf, 1, (size_t)size, f) : 0;
         fclose(f);
         if (buf) {
-            if (ics_load(&ext, buf, got, (uint8_t)i, today - 90, today + 400) < 0)
+            if (ics_load(&ext, buf, got, (uint8_t)i, win_from, win_to) < 0)
                 fprintf(stderr, "braille calendar: %s is not a calendar\n", source_labels[i]);
             free(buf);
         }
@@ -388,6 +414,14 @@ static void check_fetch(void) {
     }
 }
 
+/* Keeps DAY well inside the days held, moving them when it gets near an edge. */
+static void ensure_window(long day) {
+    if (day >= win_from + 30 && day <= win_to - 30) return;
+    set_window(day);
+    rebuild_view();
+    load_feeds();
+}
+
 /* ---------------------------------------------------------------- day view */
 
 static void free_day_labels(void) {
@@ -420,13 +454,13 @@ static int by_time(const void *a, const void *b) {
 
 static void refresh_day(uint32_t focus_id) {
     if (!day_open) return;
-    size_t own = cal_list_day(&cal, open_day, NULL, 0), outside = cal_list_day(&ext, open_day, NULL, 0);
+    size_t own = cal_list_day(&view, open_day, NULL, 0), outside = cal_list_day(&ext, open_day, NULL, 0);
     size_t total = own + outside;
     Appointment **list = calloc(total ? total : 1, sizeof *list);
     BrtRow *rows = calloc(total + 2, sizeof *rows);
     char **labels = calloc(total + 2, sizeof *labels);
     if (!list || !rows || !labels) { free(list); free(rows); free(labels); return; }
-    cal_list_day(&cal, open_day, list, own);
+    cal_list_day(&view, open_day, list, own);
     cal_list_day(&ext, open_day, list + own, outside);
     qsort(list, total, sizeof *list, by_time);
 
@@ -456,7 +490,7 @@ static void refresh_day(uint32_t focus_id) {
         }
         cap_first(labels[n]);
         rows[n].label = labels[n] ? labels[n] : "";
-        if (list[i]->id == focus_id) focus_index = n;
+        if (!list[i]->source && list[i]->series == focus_id) focus_index = n;
         n++;
     }
     labels[n] = NULL;
@@ -476,6 +510,7 @@ static void refresh_day(uint32_t focus_id) {
 }
 
 static void open_day_view(long day) {
+    ensure_window(day);
     if (day_open) bread_app_pop(app, SCREEN_DAY);
     if (bread_app_push(app, SCREEN_DAY, 0) < 0) {
         fprintf(stderr, "braille calendar: push day: %s\n", bread_app_error());
@@ -513,11 +548,21 @@ static void open_form(uint32_t id, const FormValues *values) {
     bread_app_add_text(app, form_screen, FIELD_DATE, "Date, such as december 25 or tomorrow",
                        values->date, 0);
     bread_app_add_text(app, form_screen, FIELD_NOTE, "Note", values->note, 0);
+    static const char *const repeats[REPEAT_KINDS] = {
+        "Never", "Every day", "Every weekday, Monday to Friday", "Every week", "Every 2 weeks",
+        "Every month on the same date", "Every month on the same weekday, such as the 2nd Tuesday",
+        "Every year"};
+    bread_app_add_choice(app, form_screen, FIELD_REPEAT, "Repeat", repeats, REPEAT_KINDS,
+                         (size_t)values->repeat);
+    bread_app_add_text(app, form_screen, FIELD_ENDS,
+                       "Ends, if it repeats: blank for never, a date such as december 31, or a number of times such as 10",
+                       values->ends, 0);
 }
 
 static void open_new_form(long day) {
     static FormValues v;
     memset(&v, 0, sizeof v);
+    split_series = 0;
     form_date(day, v.date, sizeof v.date);
     open_form(0, &v);
 }
@@ -531,7 +576,27 @@ static void open_edit_form(uint32_t id) {
     if (a->minute != ALL_DAY) cal_format_time(a->minute, settings.clock24, v.time, sizeof v.time);
     form_date(a->day, v.date, sizeof v.date);
     snprintf(v.note, sizeof v.note, "%s", a->note);
+    v.repeat = a->repeat;
+    if (a->until) form_date(a->until, v.ends, sizeof v.ends);
+    else if (a->count) snprintf(v.ends, sizeof v.ends, "%d", a->count);
+    split_series = 0;
     open_form(id, &v);
+}
+
+/* Changes one occurrence of a repeating appointment: a new appointment on its own, and the day left
+ * out of the series, when the form is saved. */
+static void open_edit_one(uint32_t series, long day) {
+    Appointment *a = cal_find(&cal, series);
+    if (!a) return;
+    static FormValues v;
+    memset(&v, 0, sizeof v);
+    snprintf(v.title, sizeof v.title, "%s", a->title);
+    if (a->minute != ALL_DAY) cal_format_time(a->minute, settings.clock24, v.time, sizeof v.time);
+    form_date(day, v.date, sizeof v.date);
+    snprintf(v.note, sizeof v.note, "%s", a->note);
+    open_form(0, &v);
+    split_series = series;
+    split_day = day;
 }
 
 static void read_field(uint32_t screen, uint32_t field, char *out) {
@@ -544,6 +609,9 @@ static void form_answered(uint32_t screen) {
     read_field(screen, FIELD_TIME, v.time);
     read_field(screen, FIELD_DATE, v.date);
     read_field(screen, FIELD_NOTE, v.note);
+    read_field(screen, FIELD_ENDS, v.ends);
+    v.repeat = bread_app_choice_value(app, screen, FIELD_REPEAT);
+    if (v.repeat < 0 || v.repeat >= REPEAT_KINDS) v.repeat = REPEAT_NEVER;
     form_screen = 0;
 
     int minute;
@@ -555,6 +623,24 @@ static void form_answered(uint32_t screen) {
     else if (cal_parse_time(v.time, &minute) < 0) problem = "Time not understood. Try 9:30 am, 2pm or 14:30.";
     else if (cal_parse_date(v.date, today, &day) < 0)
         problem = "Date not understood. Try december 25, tomorrow, friday or 12/25/2026.";
+    /* Ends: blank, a number of times, or a date no earlier than the first. */
+    long until = 0;
+    int count = 0;
+    if (!problem && v.repeat) {
+        const char *e = v.ends;
+        while (*e == ' ') e++;
+        int digits = *e != 0;
+        for (const char *q = e; *q && *q != ' '; q++) digits &= *q >= '0' && *q <= '9';
+        if (!*e) {
+        } else if (digits) {
+            count = atoi(e);
+            if (count < 1 || count > 999) problem = "The number of times should be from 1 to 999.";
+        } else if (cal_parse_date(e, today, &until) < 0) {
+            problem = "End not understood. Leave it blank, or type a date such as december 31, or a number such as 10.";
+        } else if (until < day) {
+            problem = "The end date is before the first one.";
+        }
+    }
     if (problem) {
         /* Show the form again as the user left it, with the message over it. */
         open_form(editing_id, &v);
@@ -570,6 +656,11 @@ static void form_answered(uint32_t screen) {
         bread_app_message(app, SCREEN_MESSAGE, "Out of memory.", 0, FEEDBACK_ERROR);
         return;
     }
+    cal_set_repeat(&cal, id, v.repeat, until, count);
+    if (split_series) {
+        cal_add_exdate(&cal, split_series, split_day);   /* the one changed, out of its series */
+        split_series = 0;
+    }
     if (save_calendar() < 0) return;
     refresh_day(id);
     if (day_open && day == open_day) {
@@ -584,23 +675,41 @@ static void form_answered(uint32_t screen) {
 
 /* ---------------------------------------------------------------- appointment menu */
 
-static void open_appt_menu(uint32_t id) {
-    if (!cal_find(&cal, id)) return;
-    menu_appt = id;
+/* VIEW_ID: an occurrence in VIEW. */
+static void open_appt_menu(uint32_t view_id) {
+    Appointment *o = cal_find(&view, view_id);
+    Appointment *a = o ? cal_find(&cal, o->series) : NULL;
+    if (!a) return;
+    menu_series = a->id;
+    menu_day = o->day;
+    menu_repeating = a->repeat != REPEAT_NEVER;
     static const BrtRow rows[] = {{MENU_EDIT, "Edit"}, {MENU_DELETE, "Delete"}, {MENU_DETAILS, "Details"}};
     bread_app_ask_choice(app, SCREEN_APPT_MENU, rows, 3, 0);
 }
 
-static void show_details(uint32_t id) {
+static void show_details(uint32_t id, long day) {
     Appointment *a = cal_find(&cal, id);
     if (!a) return;
-    char date[64], when[32], text[TITLE_MAX + NOTE_MAX + 160];
-    cal_format_date_long(a->day, date, sizeof date);
+    char date[64], when[32], text[TITLE_MAX + NOTE_MAX + 400];
+    cal_format_date_long(day, date, sizeof date);
     cal_format_time(a->minute, settings.clock24, when, sizeof when);
     cap_first(date);
     cap_first(when);
-    snprintf(text, sizeof text, "%s\n%s\n%s\n%s%s", a->title[0] ? a->title : "Untitled", date, when,
-             a->note[0] ? "Note: " : "No note", a->note);
+    char repeats[160] = "";
+    if (a->repeat) {
+        char how[96], end[80] = "";
+        cal_repeat_text(a->repeat, a->day, how, sizeof how);
+        if (a->until) {
+            char u[64];
+            cal_format_date_long(a->until, u, sizeof u);
+            snprintf(end, sizeof end, ", until %s", u);
+        } else if (a->count) {
+            snprintf(end, sizeof end, ", %d times", a->count);
+        }
+        snprintf(repeats, sizeof repeats, "\nRepeats %s%s.", how, end);
+    }
+    snprintf(text, sizeof text, "%s\n%s\n%s\n%s%s%s", a->title[0] ? a->title : "Untitled", date, when,
+             a->note[0] ? "Note: " : "No note", a->note, repeats);
     bread_app_document(app, SCREEN_DETAILS, text);
 }
 
@@ -619,17 +728,40 @@ static void show_outside(uint32_t id) {
     bread_app_document(app, SCREEN_DETAILS, text);
 }
 
+static void ask_delete(const Appointment *a, int series) {
+    char question[TITLE_MAX + 32];
+    snprintf(question, sizeof question, series ? "Delete every %s?" : "Delete %s?", a->title[0] ? a->title : "untitled");
+    bread_app_ask(app, SCREEN_CONFIRM_DELETE, question, BREAD_TEXT_DELETE, BREAD_TEXT_CANCEL, 0);
+}
+
 static void appt_menu_answered(uint32_t choice) {
-    Appointment *a = cal_find(&cal, menu_appt);
+    Appointment *a = cal_find(&cal, menu_series);
     if (!a) return;
-    if (choice == MENU_EDIT) {
-        open_edit_form(menu_appt);
+    if ((choice == MENU_EDIT || choice == MENU_DELETE) && menu_repeating) {
+        menu_action = (int)choice;
+        static const BrtRow scope[] = {{SCOPE_ONE, "Just this one"}, {SCOPE_ALL, "The whole series"}};
+        bread_app_ask_choice(app, SCREEN_SCOPE, scope, 2, 0);
+    } else if (choice == MENU_EDIT) {
+        open_edit_form(menu_series);
     } else if (choice == MENU_DELETE) {
-        char question[TITLE_MAX + 16];
-        snprintf(question, sizeof question, "Delete %s?", a->title[0] ? a->title : "untitled");
-        bread_app_ask(app, SCREEN_CONFIRM_DELETE, question, BREAD_TEXT_DELETE, BREAD_TEXT_CANCEL, 0);
+        ask_delete(a, 0);
     } else if (choice == MENU_DETAILS) {
-        show_details(menu_appt);
+        show_details(menu_series, menu_day);
+    }
+}
+
+static void scope_answered(uint32_t scope) {
+    Appointment *a = cal_find(&cal, menu_series);
+    if (!a) return;
+    if (menu_action == MENU_EDIT) {
+        if (scope == SCOPE_ONE) open_edit_one(menu_series, menu_day);
+        else open_edit_form(menu_series);
+    } else if (menu_action == MENU_DELETE) {
+        if (scope == SCOPE_ALL) { ask_delete(a, 1); return; }
+        if (cal_add_exdate(&cal, menu_series, menu_day) == 0 && save_calendar() == 0) {
+            refresh_day(0);
+            bread_app_toast(app, "Deleted this one", 0, 0);
+        }
     }
 }
 
@@ -639,19 +771,20 @@ static void toast(const char *text) { bread_app_toast(app, text, 0, 0); }
 
 static void show_week_summary(void) {
     char text[512];
-    cal_week_speech(&cal, &ext, week_start, today, text, sizeof text);
+    cal_week_speech(&view, &ext, week_start, today, text, sizeof text);
     bread_app_message(app, SCREEN_MESSAGE, text, 0, 0);
 }
 
 /* Selects DAY: the week line shows its week, and Enter opens it. ANNOUNCE shows (and speaks) the
  * date and its appointments, since the week line has no room to mark which day is selected. */
 static void select_day(long day, int announce) {
+    ensure_window(day);
     sel_day = day;
     week_start = cal_week_start(day, settings.monday_first);
     if (!announce) return;
     char date[64], text[128];
     cal_format_date_long(day, date, sizeof date);
-    size_t count = cal_count_on(&cal, day) + cal_count_on(&ext, day);
+    size_t count = cal_count_on(&view, day) + cal_count_on(&ext, day);
     snprintf(text, sizeof text, "%s%s, %zu appointment%s", day == today ? "Today, " : "", date, count,
              count == 1 ? "" : "s");
     if (day != today && text[0] >= 'a' && text[0] <= 'z') text[0] = (char)(text[0] - 'a' + 'A');
@@ -777,7 +910,7 @@ static void draw_week(void) {
         return;
     char line[WEEK_CELLS + 1], text[64], speech[512];
     uint8_t dots[64] = {0};
-    cal_week_line(&cal, &ext, week_start, today, settings.show_names, line, dots);
+    cal_week_line(&view, &ext, week_start, today, settings.show_names, line, dots);
     if (cells >= 40) {
         /* A 40-cell display has room for the month and year after the week. */
         CivilDate mid = cal_civil_from_days(week_start + 3);
@@ -785,7 +918,7 @@ static void draw_week(void) {
     } else {
         snprintf(text, sizeof text, "%s", line);
     }
-    cal_week_speech(&cal, &ext, week_start, today, speech, sizeof speech);
+    cal_week_speech(&view, &ext, week_start, today, speech, sizeof speech);
     BreadAppFrame frame = {
         .text = text, .speech_text = speech, .computer = 1,
         .context = (unsigned long)week_start, .dots = dots,
@@ -815,12 +948,14 @@ static void handle_event(const BreadEvent *e) {
         if (e->screen == SCREEN_FORM_A || e->screen == SCREEN_FORM_B) {
             if (e->screen == form_screen) {
                 if (e->value == 1) form_answered(e->screen);
-                else form_screen = 0;
+                else { form_screen = 0; split_series = 0; }
             }
         } else if (e->screen == SCREEN_APPT_MENU) {
             appt_menu_answered(e->row);
+        } else if (e->screen == SCREEN_SCOPE) {
+            scope_answered(e->row);
         } else if (e->screen == SCREEN_CONFIRM_DELETE && e->value == 1) {
-            if (cal_remove(&cal, menu_appt) == 0 && save_calendar() == 0) {
+            if (cal_remove(&cal, menu_series) == 0 && save_calendar() == 0) {
                 refresh_day(0);
                 toast("Deleted");
             }
@@ -830,6 +965,8 @@ static void handle_event(const BreadEvent *e) {
             save_settings();
             apply_zone();
             today = cal_today();
+            set_window(sel_day);
+            rebuild_view();
             load_feeds();
             refresh_day(0);
             char text[96];
@@ -859,6 +996,7 @@ static int close_app(void) {
     }
     cal_free(&cal);
     cal_free(&ext);
+    cal_free(&view);
     return 0;
 }
 
@@ -902,6 +1040,7 @@ int main(int argc, char **argv) {
     snprintf(settings_path, sizeof settings_path, "%s/settings", dir);
     cal_init(&cal);
     cal_init(&ext);
+    cal_init(&view);
     if (cal_load(&cal, cal_path) < 0)
         fprintf(stderr, "braille calendar: reading %s failed: %s\n", cal_path, strerror(errno));
     load_settings();
@@ -918,6 +1057,8 @@ int main(int argc, char **argv) {
     }
 
     today = cal_today();
+    set_window(today);
+    rebuild_view();
     go_to_this_week();
     log_move_keys();
     /* The outside calendars as last downloaded, at once; then a fresh download. */
@@ -947,7 +1088,9 @@ int main(int argc, char **argv) {
             int was_today = sel_day == today;   /* the selection follows today past midnight */
             today = now;
             if (was_today && !day_open) go_to_this_week();
-            load_feeds();                        /* the window of days moves on */
+            set_window(sel_day);                 /* the days held move on */
+            rebuild_view();
+            load_feeds();
             refresh_day(0);
         }
         if (time(NULL) - last_fetch >= REFRESH_SECONDS) start_fetch(0);

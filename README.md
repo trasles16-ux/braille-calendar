@@ -73,9 +73,22 @@ When you open a day, you get a list in the display's own style:
    appointments come first.
 3. `New appointment`.
 
-Press Enter on `New appointment` to open a form with title, time, date and
-note fields. Press Enter, or the menu key, on an appointment to edit or
-delete it, or read its details. Exit takes you back to the week.
+Press Enter on `New appointment` to open a form with title, time, date, note,
+repeat and ends fields. Press Enter, or the menu key, on an appointment to
+edit or delete it, or read its details. Exit takes you back to the week.
+
+### Repeating appointments
+
+In the form, **Repeat** can be never, every day, every weekday (Monday to
+Friday), every week, every 2 weeks, every month on the same date (such as the
+15th), every month on the same weekday (such as the 2nd Tuesday, or the last
+Friday), or every year. **Ends** is blank for never, a date such as
+`december 31`, or a number of times such as `10`.
+
+Editing or deleting a repeating appointment asks whether you mean **just this
+one** or **the whole series**. Changing just this one makes it an appointment
+of its own and leaves its day out of the series. Editing the whole series shows
+the series' first date. An appointment's details say how it repeats.
 
 Everything you type uses your own braille settings, such as UEB Grade 2.
 Only the week line is in computer braille, so that 7 days fit in 20 cells.
@@ -187,8 +200,8 @@ for installing a version by hand.
    display's address in place of `READER_IP`, and the file's real name:
 
 ```
-scp -O braille-calendar_0.5.1-1_armv7-3.2.ipk root@READER_IP:/tmp/
-ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.5.1-1_armv7-3.2.ipk
+scp -O braille-calendar_0.6.0-1_armv7-3.2.ipk root@READER_IP:/tmp/
+ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.6.0-1_armv7-3.2.ipk
 ssh root@READER_IP /sbin/reboot
 ```
 
@@ -203,7 +216,7 @@ If `scp` fails, copy it over SSH instead (on Windows, in Command Prompt, not
 PowerShell):
 
 ```
-ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.5.1-1_armv7-3.2.ipk
+ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.6.0-1_armv7-3.2.ipk
 ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar.ipk
 ```
 

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -114,6 +115,81 @@ int main(void) {
     Calendar bad;
     cal_init(&bad);
     CHECK(ics_load(&bad, "<html>Not found</html>", 22, 1, 0, 100000) == -1 && bad.count == 0);
+
+    /* Your own repeating appointments. */
+    {
+        Calendar own, v;
+        cal_init(&own);
+        cal_init(&v);
+        uint32_t w = cal_add(&own, D(2026, 12, 1), 540, "Weekly", "");
+        cal_set_repeat(&own, w, REPEAT_WEEKLY, 0, 3);
+        uint32_t wd = cal_add(&own, D(2026, 12, 5), 480, "Weekdays", "");   /* a Saturday */
+        cal_set_repeat(&own, wd, REPEAT_WEEKDAYS, D(2026, 12, 11), 0);
+        uint32_t f = cal_add(&own, D(2026, 12, 2), ALL_DAY, "Fortnight", "");
+        cal_set_repeat(&own, f, REPEAT_FORTNIGHTLY, D(2026, 12, 31), 0);
+        uint32_t md = cal_add(&own, D(2027, 1, 31), 600, "Month end", "");
+        cal_set_repeat(&own, md, REPEAT_MONTHLY_DATE, D(2027, 4, 30), 0);
+        uint32_t mw = cal_add(&own, D(2026, 12, 8), 600, "Second Tuesday", "");
+        cal_set_repeat(&own, mw, REPEAT_MONTHLY_WEEKDAY, D(2027, 2, 28), 0);
+        uint32_t lt = cal_add(&own, D(2026, 12, 29), 600, "Last Tuesday", "");
+        cal_set_repeat(&own, lt, REPEAT_MONTHLY_WEEKDAY, 0, 3);
+        uint32_t y = cal_add(&own, D(2026, 3, 15), ALL_DAY, "Yearly", "");
+        cal_set_repeat(&own, y, REPEAT_YEARLY, 0, 0);
+        uint32_t x = cal_add(&own, D(2026, 12, 1), 900, "Skipped", "");
+        cal_set_repeat(&own, x, REPEAT_WEEKLY, 0, 3);
+        cal_add_exdate(&own, x, D(2026, 12, 8));
+        uint32_t once = cal_add(&own, D(2026, 12, 20), 700, "Once", "");
+        ics_expand(&own, &v, D(2026, 1, 1), D(2027, 12, 31));
+        cal_sort(&v);
+        CHECK(total(&v, "Weekly") == 3 && has(&v, D(2026, 12, 15), 540, "Weekly"));
+        CHECK(total(&v, "Weekdays") == 5 && !has(&v, D(2026, 12, 5), -2, "Weekdays") &&
+              has(&v, D(2026, 12, 7), 480, "Weekdays") && has(&v, D(2026, 12, 11), 480, "Weekdays"));
+        CHECK(total(&v, "Fortnight") == 3 && has(&v, D(2026, 12, 16), ALL_DAY, "Fortnight") &&
+              has(&v, D(2026, 12, 30), ALL_DAY, "Fortnight"));
+        CHECK(total(&v, "Month end") == 2 && has(&v, D(2027, 3, 31), 600, "Month end"));  /* no Feb 31 */
+        CHECK(total(&v, "Second Tuesday") == 3 && has(&v, D(2027, 1, 12), 600, "Second Tuesday") &&
+              has(&v, D(2027, 2, 9), 600, "Second Tuesday"));
+        CHECK(total(&v, "Last Tuesday") == 3 && has(&v, D(2027, 1, 26), 600, "Last Tuesday") &&
+              has(&v, D(2027, 2, 23), 600, "Last Tuesday"));
+        CHECK(total(&v, "Yearly") == 2 && has(&v, D(2027, 3, 15), ALL_DAY, "Yearly"));
+        CHECK(total(&v, "Skipped") == 2 && !has(&v, D(2026, 12, 8), -2, "Skipped") &&
+              has(&v, D(2026, 12, 15), 900, "Skipped"));
+        CHECK(total(&v, "Once") == 1);
+        for (size_t i = 0; i < v.count; i++) CHECK(v.items[i].series != 0 && v.items[i].source == 0);
+        for (size_t i = 0; i < v.count; i++)
+            if (!strcmp(v.items[i].title, "Once")) CHECK(v.items[i].series == once);
+
+        char text[96];
+        cal_repeat_text(REPEAT_MONTHLY_WEEKDAY, D(2026, 12, 8), text, sizeof text);
+        CHECK(!strcmp(text, "every month on the 2nd tuesday"));
+        cal_repeat_text(REPEAT_MONTHLY_WEEKDAY, D(2026, 12, 29), text, sizeof text);
+        CHECK(!strcmp(text, "every month on the last tuesday"));
+        cal_repeat_text(REPEAT_MONTHLY_DATE, D(2027, 1, 31), text, sizeof text);
+        CHECK(!strcmp(text, "every month on the 31st"));
+        cal_repeat_text(REPEAT_MONTHLY_DATE, D(2027, 1, 12), text, sizeof text);
+        CHECK(!strcmp(text, "every month on the 12th"));
+
+        /* Saved and read back, the repeats are the same. */
+        char path[] = "/tmp/braille-calendar-repeat-XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        close(fd);
+        CHECK(cal_save(&own, path) == 0);
+        Calendar back, v2;
+        cal_init(&back);
+        cal_init(&v2);
+        CHECK(cal_load(&back, path) == 0 && back.count == own.count);
+        ics_expand(&back, &v2, D(2026, 1, 1), D(2027, 12, 31));
+        CHECK(v2.count == v.count);
+        cal_sort(&v2);
+        int same = v2.count == v.count;
+        for (size_t i = 0; same && i < v.count; i++)
+            same = v.items[i].day == v2.items[i].day && v.items[i].minute == v2.items[i].minute &&
+                   !strcmp(v.items[i].title, v2.items[i].title);
+        CHECK(same);
+        unlink(path);
+        cal_free(&own); cal_free(&v); cal_free(&back); cal_free(&v2);
+    }
 
     /* A real published calendar, if a path is given (prints counts only, nothing private). */
     const char *real = getenv("ICS_FILE");

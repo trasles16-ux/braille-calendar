@@ -413,6 +413,71 @@ uint32_t cal_append(Calendar *cal, long day, int minute, const char *title, cons
 
 void cal_sort(Calendar *cal) { sort(cal); }
 
+int cal_set_repeat(Calendar *cal, uint32_t id, int repeat, long until, int count) {
+    Appointment *a = cal_find(cal, id);
+    if (!a) return -1;
+    a->repeat = (uint8_t)(repeat > 0 && repeat < REPEAT_KINDS ? repeat : REPEAT_NEVER);
+    a->until = a->repeat ? until : 0;
+    a->count = a->repeat && !until ? count : 0;
+    if (!a->repeat) a->nex = 0;
+    return 0;
+}
+
+int cal_add_exdate(Calendar *cal, uint32_t id, long day) {
+    Appointment *a = cal_find(cal, id);
+    if (!a || !a->repeat) return -1;
+    for (int k = 0; k < a->nex; k++) if (a->ex[k] == day) return 0;
+    if (a->nex < sizeof a->ex / sizeof *a->ex) { a->ex[a->nex++] = day; return 0; }
+    /* Full: drop the oldest, which is the least likely to matter. */
+    int oldest = 0;
+    for (int k = 1; k < a->nex; k++) if (a->ex[k] < a->ex[oldest]) oldest = k;
+    a->ex[oldest] = day;
+    return 0;
+}
+
+static const char *const ordinals[] = {"", "1st", "2nd", "3rd", "4th", "last"};
+
+/* Which weekday of its month DAY is: 1..4, or 5 for the last (a 5th is always the last). */
+static int nth_in_month(long day) {
+    CivilDate c = cal_civil_from_days(day);
+    int nth = (c.day - 1) / 7 + 1;
+    if (nth >= 4 && c.day + 7 > cal_days_in_month(c.year, c.month)) nth = 5;
+    return nth;
+}
+
+void cal_repeat_text(int repeat, long day, char *out, size_t size) {
+    CivilDate c = cal_civil_from_days(day);
+    switch (repeat) {
+    case REPEAT_DAILY: snprintf(out, size, "every day"); break;
+    case REPEAT_WEEKDAYS: snprintf(out, size, "every weekday"); break;
+    case REPEAT_WEEKLY: snprintf(out, size, "every week on %s", cal_weekday_names[cal_weekday(day)]); break;
+    case REPEAT_FORTNIGHTLY: snprintf(out, size, "every 2 weeks on %s", cal_weekday_names[cal_weekday(day)]); break;
+    case REPEAT_MONTHLY_DATE: snprintf(out, size, "every month on the %d%s", c.day,
+                                       c.day % 10 == 1 && c.day != 11 ? "st" : c.day % 10 == 2 && c.day != 12 ? "nd" :
+                                       c.day % 10 == 3 && c.day != 13 ? "rd" : "th"); break;
+    case REPEAT_MONTHLY_WEEKDAY: snprintf(out, size, "every month on the %s %s", ordinals[nth_in_month(day)],
+                                          cal_weekday_names[cal_weekday(day)]); break;
+    case REPEAT_YEARLY: snprintf(out, size, "every year on %s %d", cal_month_names[c.month], c.day); break;
+    default: snprintf(out, size, "never"); break;
+    }
+}
+
+void cal_repeat_rule(int repeat, long day, char *out, size_t size) {
+    static const char *const codes[7] = {"SU", "MO", "TU", "WE", "TH", "FR", "SA"};
+    int nth = nth_in_month(day);
+    switch (repeat) {
+    case REPEAT_DAILY: snprintf(out, size, "FREQ=DAILY"); break;
+    case REPEAT_WEEKDAYS: snprintf(out, size, "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"); break;
+    case REPEAT_WEEKLY: snprintf(out, size, "FREQ=WEEKLY"); break;
+    case REPEAT_FORTNIGHTLY: snprintf(out, size, "FREQ=WEEKLY;INTERVAL=2"); break;
+    case REPEAT_MONTHLY_DATE: snprintf(out, size, "FREQ=MONTHLY"); break;
+    case REPEAT_MONTHLY_WEEKDAY: snprintf(out, size, "FREQ=MONTHLY;BYDAY=%d%s", nth == 5 ? -1 : nth,
+                                          codes[cal_weekday(day)]); break;
+    case REPEAT_YEARLY: snprintf(out, size, "FREQ=YEARLY"); break;
+    default: out[0] = 0; break;
+    }
+}
+
 void cal_clear(Calendar *cal) { cal->count = 0; }
 
 Appointment *cal_find(Calendar *cal, uint32_t id) {
@@ -462,7 +527,7 @@ size_t cal_list_day(Calendar *cal, long day, Appointment **out, size_t max) {
 int cal_load(Calendar *cal, const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) return errno == ENOENT ? 0 : -1;
-    char line[TITLE_MAX + NOTE_MAX + 64];
+    char line[TITLE_MAX + NOTE_MAX + 1024];
     while (fgets(line, sizeof line, f)) {
         size_t len = strlen(line);
         if (len && line[len - 1] != '\n' && !feof(f)) {     /* overlong line: skip the rest */
@@ -470,8 +535,8 @@ int cal_load(Calendar *cal, const char *path) {
             while ((c = fgetc(f)) != EOF && c != '\n') {}
         }
         line[strcspn(line, "\r\n")] = 0;
-        char *field[4] = {line, NULL, NULL, NULL};
-        for (int i = 1; i < 4; i++) {
+        char *field[7] = {line, NULL, NULL, NULL, NULL, NULL, NULL};
+        for (int i = 1; i < 7; i++) {
             char *tab = field[i - 1] ? strchr(field[i - 1], '\t') : NULL;
             if (!tab) break;
             *tab = 0;
@@ -492,6 +557,27 @@ int cal_load(Calendar *cal, const char *path) {
         a->minute = minute;
         copy_clean(a->title, sizeof a->title, field[2]);
         copy_clean(a->note, sizeof a->note, field[3]);
+        /* Repeating: kind, "until:YYYY-MM-DD" or "count:N" (or empty), "YYYY-MM-DD,..." left out. */
+        if (field[4]) {
+            int kind = atoi(field[4]);
+            if (kind > 0 && kind < REPEAT_KINDS) a->repeat = (uint8_t)kind;
+        }
+        if (a->repeat && field[5]) {
+            if (sscanf(field[5], "until:%4d-%2d-%2d", &y, &m, &d) == 3 && m >= 1 && m <= 12 && d >= 1 &&
+                d <= cal_days_in_month(y, m))
+                a->until = cal_days_from_civil(y, m, d);
+            else if (!strncmp(field[5], "count:", 6) && atoi(field[5] + 6) > 0)
+                a->count = atoi(field[5] + 6);
+        }
+        if (a->repeat && field[6])
+            for (char *p = field[6]; *p && a->nex < sizeof a->ex / sizeof *a->ex;) {
+                if (sscanf(p, "%4d-%2d-%2d", &y, &m, &d) == 3 && m >= 1 && m <= 12 && d >= 1 &&
+                    d <= cal_days_in_month(y, m))
+                    a->ex[a->nex++] = cal_days_from_civil(y, m, d);
+                char *comma = strchr(p, ',');
+                if (!comma) break;
+                p = comma + 1;
+            }
     }
     int failed = ferror(f);
     fclose(f);
@@ -512,7 +598,22 @@ int cal_save(const Calendar *cal, const char *path) {
         char when[16];
         if (a->minute == ALL_DAY) strcpy(when, "-");
         else snprintf(when, sizeof when, "%02d:%02d", a->minute / 60, a->minute % 60);
-        fprintf(f, "%04d-%02d-%02d\t%s\t%s\t%s\n", c.year, c.month, c.day, when, a->title, a->note);
+        fprintf(f, "%04d-%02d-%02d\t%s\t%s\t%s", c.year, c.month, c.day, when, a->title, a->note);
+        if (a->repeat) {
+            fprintf(f, "\t%d\t", a->repeat);
+            if (a->until) {
+                CivilDate u = cal_civil_from_days(a->until);
+                fprintf(f, "until:%04d-%02d-%02d", u.year, u.month, u.day);
+            } else if (a->count) {
+                fprintf(f, "count:%d", a->count);
+            }
+            fputc('\t', f);
+            for (int k = 0; k < a->nex; k++) {
+                CivilDate x = cal_civil_from_days(a->ex[k]);
+                fprintf(f, "%s%04d-%02d-%02d", k ? "," : "", x.year, x.month, x.day);
+            }
+        }
+        fputc('\n', f);
     }
     int failed = fflush(f) != 0 || fsync(fd) != 0;
     failed |= fclose(f) != 0;

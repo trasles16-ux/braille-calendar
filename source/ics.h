@@ -14,4 +14,9 @@
  * unsorted (call cal_sort after). Returns the number added, or -1 when TEXT isn't a calendar. */
 int ics_load(Calendar *cal, const char *text, size_t len, uint8_t source, long from, long to);
 
+/* Your own appointments as occurrences on days FROM..TO, appended to OUT (unsorted): a repeating
+ * one once for each day it falls on, without the days left out. Each occurrence's SERIES is the
+ * appointment's id. Returns the number added. */
+int ics_expand(const Calendar *own, Calendar *out, long from, long to);
+
 #endif

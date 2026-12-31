@@ -447,6 +447,44 @@ static int excluded(const Ics *ics, const Event *e, const Dt *at) {
     return 0;
 }
 
+int ics_expand(const Calendar *own, Calendar *out, long from, long to) {
+    int added = 0;
+    for (size_t i = 0; i < own->count; i++) {
+        const Appointment *a = &own->items[i];
+        if (!a->repeat) {
+            if (a->day >= from && a->day <= to && cal_append(out, a->day, a->minute, a->title, a->note, 0)) {
+                out->items[out->count - 1].series = a->id;
+                added++;
+            }
+            continue;
+        }
+        char text[64];
+        Rule r;
+        cal_repeat_rule(a->repeat, a->day, text, sizeof text);
+        parse_rule(text, &r);
+        /* "Every weekday" from a Saturday starts on the Monday; the other kinds start on DAY. */
+        int start_counts = rule_matches(&r, a->day, a->day) || a->repeat != REPEAT_WEEKDAYS;
+        int count = 0;
+        long d = a->day;
+        for (long iter = 0; iter < MAX_ITER && d <= to; iter++, d++) {
+            if (a->until && d > a->until) break;
+            if (d == a->day ? !start_counts : !rule_matches(&r, a->day, d)) continue;
+            if (a->count && ++count > a->count) break;
+            if (d < from) continue;
+            int left_out = 0;
+            for (int k = 0; k < a->nex; k++) left_out |= a->ex[k] == d;
+            if (left_out) continue;
+            if (cal_append(out, d, a->minute, a->title, a->note, 0)) {
+                Appointment *o = &out->items[out->count - 1];
+                o->series = a->id;
+                o->repeat = a->repeat;
+                added++;
+            }
+        }
+    }
+    return added;
+}
+
 int ics_load(Calendar *cal, const char *text, size_t len, uint8_t source, long from, long to) {
     Ics ics;
     memset(&ics, 0, sizeof ics);
