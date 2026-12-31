@@ -225,8 +225,8 @@ for installing a version by hand.
    display's address in place of `READER_IP`, and the file's real name:
 
 ```
-scp -O braille-calendar_0.7.0-1_armv7-3.2.ipk root@READER_IP:/tmp/
-ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.7.0-1_armv7-3.2.ipk
+scp -O braille-calendar_0.7.1-1_armv7-3.2.ipk root@READER_IP:/tmp/
+ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.7.1-1_armv7-3.2.ipk
 ssh root@READER_IP /sbin/reboot
 ```
 
@@ -241,7 +241,7 @@ If `scp` fails, copy it over SSH instead (on Windows, in Command Prompt, not
 PowerShell):
 
 ```
-ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.7.0-1_armv7-3.2.ipk
+ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.7.1-1_armv7-3.2.ipk
 ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar.ipk
 ```
 

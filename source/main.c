@@ -590,7 +590,9 @@ static void form_date(long day, char *out, size_t size) {
 }
 
 static void open_form(uint32_t id, const FormValues *values) {
-    form_screen = form_screen == SCREEN_FORM_A ? SCREEN_FORM_B : SCREEN_FORM_A;
+    static uint32_t last_form = SCREEN_FORM_B;
+    last_form = last_form == SCREEN_FORM_A ? SCREEN_FORM_B : SCREEN_FORM_A;
+    form_screen = last_form;
     editing_id = id;
     if (bread_app_form(app, form_screen, id ? "Edit appointment" : "New appointment",
                        BREAD_TEXT_SAVE, BREAD_TEXT_CANCEL) < 0) {
@@ -914,11 +916,12 @@ static void reap_children(void) {
 static void hold_awake(int on) {
     if (on == holding) return;
     holding = on;
+    fprintf(stderr, "braille calendar: %s the display awake\n", on ? "holding" : "no longer holding");
     run_background(on ? PM_SEND "/power_manager hwcommon.powerManager.service.getWakeLock string:soon int32:1 "
                         "string:braillecalendar && " PM_SEND "/wakelocks/cpu/braillecalendar/soon "
-                        "hwcommon.powerManager.wakelock.acquire >/dev/null 2>&1"
+                        "hwcommon.powerManager.wakelock.acquire >/dev/null"
                       : PM_SEND "/wakelocks/cpu/braillecalendar/soon hwcommon.powerManager.wakelock.release "
-                        ">/dev/null 2>&1");
+                        ">/dev/null");
 }
 
 static int is_done(uint32_t key, long long at) {
@@ -965,7 +968,7 @@ static void load_done(void) {
 static void ring(const Reminder *r, int n) {
     if (n <= 0) return;
     long long now = now_minutes(NULL);
-    run_background(PM_SEND "/power_manager hwcommon.powerManager.service.wakeUp >/dev/null 2>&1");
+    run_background(PM_SEND "/power_manager hwcommon.powerManager.service.wakeUp >/dev/null");
     for (int i = 0; i < n; i++) {
         char text[TITLE_MAX + 128];
         cal_reminder_text(&r[i], now, settings.clock24, text, sizeof text);
@@ -1033,10 +1036,16 @@ static int check_reminders(void) {
 
     /* The next one: from the calendars, or a snooze. */
     long long next = -1;
-    Reminder ahead[1];
-    if (cal_reminders_between(&view, &ext, now, now + 2 * 1440, settings.default_lead,
-                              settings.outside_alerts, ahead, 1))
-        next = ahead[0].at;
+    static Reminder ahead[256];
+    size_t nahead = cal_reminders_between(&view, &ext, now, now + 2 * 1440, settings.default_lead,
+                                          settings.outside_alerts, ahead, 256);
+    if (nahead) next = ahead[0].at;      /* sorted: the earliest of those kept */
+    if (nahead > 256) {
+        /* More than kept: the earliest may be among the rest. Look a day ahead at most. */
+        nahead = cal_reminders_between(&view, &ext, now, now + 1440, settings.default_lead,
+                                       settings.outside_alerts, ahead, 256);
+        if (nahead) next = ahead[0].at;
+    }
     for (int i = 0; i < snoozed_count; i++) if (next < 0 || snoozed[i].at < next) next = snoozed[i].at;
     long long wait_s = next < 0 ? -1 : (next - now) * 60 - seconds;
     hold_awake(wait_s >= 0 && wait_s <= HOLD_SECONDS);
@@ -1044,7 +1053,15 @@ static int check_reminders(void) {
         struct itimerspec when;
         memset(&when, 0, sizeof when);
         if (wait_s > WAKE_LEAD_SECONDS) when.it_value.tv_sec = (time_t)(wait_s - WAKE_LEAD_SECONDS);
-        timerfd_settime(wake_fd, 0, &when, NULL);   /* zero disarms it */
+        static long long armed_for = -2;
+        if (timerfd_settime(wake_fd, 0, &when, NULL) < 0)   /* zero disarms it */
+            fprintf(stderr, "braille calendar: wake timer: %s\n", strerror(errno));
+        else if (next != armed_for) {
+            armed_for = next;
+            if (next < 0) fprintf(stderr, "braille calendar: no reminder in the next 2 days\n");
+            else fprintf(stderr, "braille calendar: next reminder at %02lld:%02lld, in %lld s; wake timer in %ld s\n",
+                         next % 1440 / 60, next % 60, wait_s, (long)when.it_value.tv_sec);
+        }
     }
     if (wait_s < 0 || wait_s > 60) return 60000;
     return wait_s <= 0 ? 1000 : (int)(wait_s * 1000);
