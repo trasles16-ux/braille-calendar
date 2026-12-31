@@ -63,7 +63,23 @@ typedef struct {
     /* Saved: UID names a repeating appointment for good (ids change each run); FROM is the UID of
      * the series an appointment was changed out of on its own, or 0. */
     uint32_t uid, from;
+    /* Reminder: minutes before (0 at the time), REMIND_NONE, or REMIND_DEFAULT (the setting: for
+     * a timed appointment the default lead, for an all-day one none). */
+    int remind;
 } Appointment;
+
+enum { REMIND_DEFAULT = -2, REMIND_NONE = -1 };
+#define REMIND_ALL_DAY_MINUTE (9 * 60)   /* an all-day appointment's reminder counts from 9:00 am */
+
+/* A reminder due: AT in local minutes (day * 1440 + minute), for the occurrence on DAY at MINUTE. */
+typedef struct {
+    long long at;
+    long day;
+    int minute, lead;
+    uint8_t source;
+    uint32_t key;              /* the same for the same occurrence on every run */
+    char title[TITLE_MAX];
+} Reminder;
 
 enum { REPEAT_NEVER, REPEAT_DAILY, REPEAT_WEEKDAYS, REPEAT_WEEKLY, REPEAT_FORTNIGHTLY,
        REPEAT_MONTHLY_DATE, REPEAT_MONTHLY_WEEKDAY, REPEAT_YEARLY, REPEAT_WEEKLY_DAYS, REPEAT_KINDS };
@@ -94,6 +110,16 @@ int cal_update(Calendar *, uint32_t id, long day, int minute, const char *title,
 int cal_remove(Calendar *, uint32_t id);
 /* Sets how an appointment repeats. 0, or -1 if ID is unknown. */
 int cal_set_repeat(Calendar *, uint32_t id, int repeat, int days, long until, int count);
+/* The minutes before A that its reminder comes, or -1 for none: DEFAULT_LEAD is the setting for
+ * timed appointments (-1: none); OUTSIDE_ON is whether outside calendars' appointments remind. */
+int cal_reminder_lead(const Appointment *a, int default_lead, int outside_on);
+/* The reminders due from FROM (exclusive) to TO (inclusive), local minutes, from VIEW (your own,
+ * as occurrences) and EXT (outside calendars, may be NULL), in time order: up to MAX in OUT;
+ * returns how many there are. */
+size_t cal_reminders_between(const Calendar *view, const Calendar *ext, long long from, long long to,
+                             int default_lead, int outside_on, Reminder *out, size_t max);
+/* "Dentist, 3:00 pm, in 15 minutes", "Board meeting, now", "Holiday, tomorrow" */
+void cal_reminder_text(const Reminder *r, long long now, int clock24, char *out, size_t size);
 /* A UID for a new series, unused in CAL. */
 uint32_t cal_new_uid(const Calendar *);
 /* How many of CAL's appointments were changed out of the series with UID on their own. */

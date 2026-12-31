@@ -252,6 +252,89 @@ int main(void) {
         cal_free(&own); cal_free(&v); cal_free(&back);
     }
 
+    /* Reminders. */
+    {
+        Calendar own, v, outside;
+        cal_init(&own);
+        cal_init(&v);
+        cal_init(&outside);
+        long day = D(2027, 1, 5);
+        long long midnight = (long long)day * 1440;
+        cal_add(&own, day, 15 * 60, "Dentist", "");                       /* default: 15 before */
+        uint32_t none = cal_add(&own, day, 16 * 60, "Quiet", "");
+        cal_find(&own, none)->remind = REMIND_NONE;
+        uint32_t hour = cal_add(&own, day, 18 * 60, "Dinner", "");
+        cal_find(&own, hour)->remind = 60;
+        cal_add(&own, day, ALL_DAY, "Birthday", "");                      /* all day: none by default */
+        uint32_t ad = cal_add(&own, day + 1, ALL_DAY, "Trip", "");
+        cal_find(&own, ad)->remind = 1440;                               /* a day before 9:00 am */
+        uint32_t wk = cal_add(&own, day, 8 * 60, "Gym", "");
+        cal_set_repeat(&own, wk, REPEAT_DAILY, 0, 0, 3);
+        cal_find(&own, wk)->remind = 0;                                  /* at the time */
+        cal_append(&outside, day, 10 * 60, "Board", "", 2);                 /* outside: default 15 */
+        ics_expand(&own, &v, day - 10, day + 10);
+        cal_sort(&v);
+        Reminder r[16];
+        size_t n = cal_reminders_between(&v, &outside, midnight - 1440, midnight + 2 * 1440 - 1, 15, 1, r, 16);
+        /* Trip (Jan 5 9:00, for Jan 6), Gym 8:00, Board 9:45, Dentist 14:45, Dinner 17:00, Gym Jan 6 8:00. */
+        CHECK(n == 6);
+        CHECK(n >= 6 && !strcmp(r[0].title, "Gym") && r[0].at == midnight + 8 * 60);
+        CHECK(n >= 6 && !strcmp(r[1].title, "Trip") && r[1].at == midnight + 9 * 60);
+        CHECK(n >= 6 && !strcmp(r[2].title, "Board") && r[2].at == midnight + 9 * 60 + 45 && r[2].source == 2);
+        CHECK(n >= 6 && !strcmp(r[3].title, "Dentist") && r[3].at == midnight + 14 * 60 + 45);
+        CHECK(n >= 6 && !strcmp(r[4].title, "Dinner") && r[4].at == midnight + 17 * 60);
+        CHECK(n >= 6 && !strcmp(r[5].title, "Gym") && r[5].at == midnight + 1440 + 8 * 60);
+        /* Outside calendars switched off. */
+        CHECK(cal_reminders_between(&v, &outside, midnight - 1440, midnight + 2 * 1440 - 1, 15, 0, r, 16) == 5);
+        /* No default lead: only those with their own. */
+        CHECK(cal_reminders_between(&v, NULL, midnight - 1440, midnight + 2 * 1440 - 1, -1, 1, r, 16) == 4);
+        /* FROM is exclusive and TO inclusive, so each comes once across back-to-back windows. */
+        size_t a = cal_reminders_between(&v, &outside, midnight - 1440, midnight + 14 * 60 + 45, 15, 1, r, 16);
+        size_t b = cal_reminders_between(&v, &outside, midnight + 14 * 60 + 45, midnight + 2 * 1440 - 1, 15, 1, r, 16);
+        CHECK(a + b == 6);
+        /* The same occurrence has the same key on every run, and different ones differ. */
+        Reminder r2[16];
+        cal_reminders_between(&v, &outside, midnight - 1440, midnight + 2 * 1440 - 1, 15, 1, r, 16);
+        cal_reminders_between(&v, &outside, midnight - 1440, midnight + 2 * 1440 - 1, 15, 1, r2, 16);
+        CHECK(r[3].key == r2[3].key && r[0].key != r[5].key);
+
+        char text[160];
+        Reminder dentist = r[3];
+        cal_reminder_text(&dentist, midnight + 14 * 60 + 45, 0, text, sizeof text);
+        CHECK(!strcmp(text, "Dentist, 3:00 pm, in 15 minutes"));
+        cal_reminder_text(&dentist, midnight + 15 * 60, 0, text, sizeof text);
+        CHECK(!strcmp(text, "Dentist, 3:00 pm, now"));
+        cal_reminder_text(&dentist, midnight + 13 * 60, 1, text, sizeof text);
+        CHECK(!strcmp(text, "Dentist, 15:00, in 2 hours"));
+        Reminder trip = r[1];
+        cal_reminder_text(&trip, midnight + 9 * 60, 0, text, sizeof text);
+        CHECK(!strcmp(text, "Trip, tomorrow"));
+
+        /* Saved and read back, reminders are kept; the default isn't written. */
+        char path[] = "/tmp/braille-calendar-remind-XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        close(fd);
+        CHECK(cal_save(&own, path) == 0);
+        Calendar back;
+        cal_init(&back);
+        CHECK(cal_load(&back, path) == 0 && back.count == own.count);
+        for (size_t i = 0; i < back.count; i++) {
+            const Appointment *x = &back.items[i];
+            if (!strcmp(x->title, "Quiet")) CHECK(x->remind == REMIND_NONE);
+            if (!strcmp(x->title, "Dinner")) CHECK(x->remind == 60);
+            if (!strcmp(x->title, "Dentist")) CHECK(x->remind == REMIND_DEFAULT);
+            if (!strcmp(x->title, "Gym")) CHECK(x->remind == 0 && x->repeat == REPEAT_DAILY && x->count == 3);
+        }
+        FILE *ff = fopen(path, "r");
+        char lineb[1024];
+        while (ff && fgets(lineb, sizeof lineb, ff))
+            if (strstr(lineb, "Dentist")) CHECK(!strchr(strchr(lineb, '\t') + 1 + strcspn(strchr(lineb, '\t') + 1, "\t") + 1 + strcspn(strchr(strchr(lineb, '\t') + 1, '\t') + 1, "\t") + 1, '\t'));
+        if (ff) fclose(ff);
+        unlink(path);
+        cal_free(&own); cal_free(&v); cal_free(&outside); cal_free(&back);
+    }
+
     /* A real published calendar, if a path is given (prints counts only, nothing private). */
     const char *real = getenv("ICS_FILE");
     if (real) {

@@ -50,6 +50,7 @@ week, and the routing keys past cell 20 do nothing.
 - `s`: summary of the week (which days have appointments).
 - `r`: update the outside calendars now.
 - `z`: choose your time zone, used for the outside calendars' times.
+- `a`: reminders: the default reminder, and whether outside calendars remind.
 - `d`: dates or weekday names.
 - `m`: start weeks on Monday or on Sunday.
 - `c`: 12-hour or 24-hour times.
@@ -111,6 +112,25 @@ In go to date (`g`), you can also move forward or back from the selected day:
 months (`+3d` and `-1m` work too). Or type it out: `in 3 days`, `2 weeks ago`,
 `next month`, `last year`.
 
+## Reminders
+
+Each appointment has a **Reminder** in its form: the default, none, at the
+time, 5, 10, 15 or 30 minutes before, 1 or 2 hours before, or 1 day before.
+The default is 15 minutes before for an appointment with a time, and none for
+an all-day one (an all-day reminder counts from 9:00 am). Press `a` to change
+the default.
+
+A reminder shows over whatever app is in front, from the display's
+notification centre, with a sound and the vibration motor: choose **Snooze 5
+minutes** or **Dismiss**. Repeating appointments remind for each day, and the
+appointments from outside calendars remind too (press `a` to turn that off).
+
+The calendar starts when the display starts, so reminders come without opening
+it first. They wake the display from sleep, but not when it is off: the display
+can't switch itself on from off, so leave it on or asleep. A reminder missed by
+up to 30 minutes, because the display was off, still shows when it starts
+again.
+
 ## Outside calendars: Outlook, Google and others
 
 Braille Calendar can show the appointments from your Outlook and Google
@@ -124,10 +144,10 @@ open, and when you press `r`. The last copy is kept, so they're still there
 without Wi-Fi. Repeating appointments, deleted or moved occurrences, all-day
 and multi-day events and time zones are all handled.
 
-The display's Linux runs on UTC (the firmware keeps the time zone you set to
-itself), so the calendar asks for your time zone the first time it finds
-outside calendars, from a list of common ones. Press `z` to change it. It uses
-the display's own time zone database, so daylight saving is right too.
+The display's Linux runs on UTC, and the firmware's clock keeps the time zone
+you set as an offset of its own. The calendar reads that, so times match the
+display's clock. Press `z` to choose a named time zone instead, which follows
+daylight saving changes by itself.
 
 ### Getting the links
 
@@ -166,8 +186,9 @@ Then press `r` in the calendar. The file is kept where only the system can read
 it, and run the same command again to change it. On a Mac or Linux computer, the
 same command works in Terminal.
 
-The first time it finds outside calendars, the calendar asks for your time zone
-(press `z` to change it later).
+The calendar uses the time zone you set on the display's clock. If it can't
+find that, it asks for your time zone the first time it finds outside
+calendars (press `z` to choose one yourself).
 
 ### Public holidays
 
@@ -204,8 +225,8 @@ for installing a version by hand.
    display's address in place of `READER_IP`, and the file's real name:
 
 ```
-scp -O braille-calendar_0.6.1-1_armv7-3.2.ipk root@READER_IP:/tmp/
-ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.6.1-1_armv7-3.2.ipk
+scp -O braille-calendar_0.7.0-1_armv7-3.2.ipk root@READER_IP:/tmp/
+ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.7.0-1_armv7-3.2.ipk
 ssh root@READER_IP /sbin/reboot
 ```
 
@@ -220,7 +241,7 @@ If `scp` fails, copy it over SSH instead (on Windows, in Command Prompt, not
 PowerShell):
 
 ```
-ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.6.1-1_armv7-3.2.ipk
+ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.7.0-1_armv7-3.2.ipk
 ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar.ipk
 ```
 

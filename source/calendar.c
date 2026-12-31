@@ -385,6 +385,7 @@ static Appointment *append(Calendar *cal) {
     Appointment *a = &cal->items[cal->count++];
     memset(a, 0, sizeof *a);
     a->id = cal->next_id++;
+    a->remind = REMIND_DEFAULT;
     return a;
 }
 
@@ -571,8 +572,8 @@ int cal_load(Calendar *cal, const char *path) {
             while ((c = fgetc(f)) != EOF && c != '\n') {}
         }
         line[strcspn(line, "\r\n")] = 0;
-        char *field[9] = {line, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
-        for (int i = 1; i < 9; i++) {
+        char *field[10] = {line, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+        for (int i = 1; i < 10; i++) {
             char *tab = field[i - 1] ? strchr(field[i - 1], '\t') : NULL;
             if (!tab) break;
             *tab = 0;
@@ -603,6 +604,10 @@ int cal_load(Calendar *cal, const char *path) {
         }
         if (field[7]) a->uid = (uint32_t)strtoul(field[7], NULL, 10);
         if (field[8]) a->from = (uint32_t)strtoul(field[8], NULL, 10);
+        if (field[9] && *field[9]) {
+            int r = atoi(field[9]);
+            if (r == REMIND_NONE || (r >= 0 && r <= 7 * 1440)) a->remind = r;
+        }
         if (a->repeat && field[5]) {
             if (sscanf(field[5], "until:%4d-%2d-%2d", &y, &m, &d) == 3 && m >= 1 && m <= 12 && d >= 1 &&
                 d <= cal_days_in_month(y, m))
@@ -640,7 +645,7 @@ int cal_save(const Calendar *cal, const char *path) {
         if (a->minute == ALL_DAY) strcpy(when, "-");
         else snprintf(when, sizeof when, "%02d:%02d", a->minute / 60, a->minute % 60);
         fprintf(f, "%04d-%02d-%02d\t%s\t%s\t%s", c.year, c.month, c.day, when, a->title, a->note);
-        if (a->repeat || a->from) {
+        if (a->repeat || a->from || a->remind != REMIND_DEFAULT) {
             if (a->repeat == REPEAT_WEEKLY_DAYS) fprintf(f, "\t%d:%d\t", a->repeat, a->days);
             else fprintf(f, "\t%d\t", a->repeat);
             if (a->until) {
@@ -654,7 +659,8 @@ int cal_save(const Calendar *cal, const char *path) {
                 CivilDate x = cal_civil_from_days(a->ex[k]);
                 fprintf(f, "%s%04d-%02d-%02d", k ? "," : "", x.year, x.month, x.day);
             }
-            fprintf(f, "\t%u\t%u", (unsigned)a->uid, (unsigned)a->from);
+            fprintf(f, "\t%u\t%u\t", (unsigned)a->uid, (unsigned)a->from);
+            if (a->remind != REMIND_DEFAULT) fprintf(f, "%d", a->remind);
         }
         fputc('\n', f);
     }
@@ -768,4 +774,81 @@ size_t cal_remove_from(Calendar *cal, uint32_t uid) {
     }
     cal->count = out;
     return n;
+}
+
+/* ---------------------------------------------------------------- reminders */
+
+int cal_reminder_lead(const Appointment *a, int default_lead, int outside_on) {
+    if (a->source && !outside_on) return -1;
+    if (a->remind != REMIND_DEFAULT) return a->remind;                /* none (-1), or a lead */
+    return a->minute == ALL_DAY ? -1 : default_lead;
+}
+
+static uint32_t reminder_key(const Appointment *a) {
+    uint32_t h = 2166136261u;
+    for (const char *p = a->title; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+    long long parts[3] = {a->day, a->minute, a->source};
+    for (int i = 0; i < 3; i++)
+        for (int b = 0; b < 8; b++) h = (h ^ (uint8_t)(parts[i] >> (8 * b))) * 16777619u;
+    return h ? h : 1;
+}
+
+static int by_at(const void *x, const void *y) {
+    const Reminder *a = x, *b = y;
+    return a->at < b->at ? -1 : a->at > b->at;
+}
+
+static void collect(const Calendar *cal, long long from, long long to, int default_lead, int outside_on,
+                    Reminder *out, size_t max, size_t *n) {
+    if (!cal) return;
+    for (size_t i = 0; i < cal->count; i++) {
+        const Appointment *a = &cal->items[i];
+        int lead = cal_reminder_lead(a, default_lead, outside_on);
+        if (lead < 0) continue;
+        long long start = (long long)a->day * 1440 + (a->minute == ALL_DAY ? REMIND_ALL_DAY_MINUTE : a->minute);
+        long long at = start - lead;
+        if (at <= from || at > to) continue;
+        if (*n < max) {
+            Reminder *r = &out[*n];
+            r->at = at;
+            r->day = a->day;
+            r->minute = a->minute;
+            r->lead = lead;
+            r->source = a->source;
+            r->key = reminder_key(a);
+            snprintf(r->title, sizeof r->title, "%s", a->title[0] ? a->title : "Untitled");
+        }
+        (*n)++;
+    }
+}
+
+size_t cal_reminders_between(const Calendar *view, const Calendar *ext, long long from, long long to,
+                             int default_lead, int outside_on, Reminder *out, size_t max) {
+    size_t n = 0;
+    collect(view, from, to, default_lead, 1, out, max, &n);
+    collect(ext, from, to, default_lead, outside_on, out, max, &n);
+    if (out && n) qsort(out, n < max ? n : max, sizeof *out, by_at);
+    return n;
+}
+
+void cal_reminder_text(const Reminder *r, long long now, int clock24, char *out, size_t size) {
+    long long start = (long long)r->day * 1440 + (r->minute == ALL_DAY ? REMIND_ALL_DAY_MINUTE : r->minute);
+    long long left = start - now;
+    char when[96];
+    long today = (long)(now / 1440);
+    if (r->minute == ALL_DAY) {
+        if (r->day == today) snprintf(when, sizeof when, "today");
+        else if (r->day == today + 1) snprintf(when, sizeof when, "tomorrow");
+        else { char d[64]; cal_format_date_long(r->day, d, sizeof d); snprintf(when, sizeof when, "on %s", d); }
+    } else {
+        char t[32], ahead[48];
+        cal_format_time(r->minute, clock24, t, sizeof t);
+        if (left <= 0) snprintf(ahead, sizeof ahead, "now");
+        else if (left < 60) snprintf(ahead, sizeof ahead, "in %lld minute%s", left, left == 1 ? "" : "s");
+        else if (left < 1440 && left % 60 == 0) snprintf(ahead, sizeof ahead, "in %lld hour%s", left / 60, left == 60 ? "" : "s");
+        else if (left < 1440) snprintf(ahead, sizeof ahead, "in %lld hours %lld minutes", left / 60, left % 60);
+        else snprintf(ahead, sizeof ahead, r->day == today + 1 ? "tomorrow" : "in %lld days", left / 1440);
+        snprintf(when, sizeof when, "%s, %s", t, ahead);
+    }
+    snprintf(out, size, "%s, %s", r->title, when);
 }

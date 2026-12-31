@@ -25,6 +25,8 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <poll.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,10 +42,10 @@
 #define REFRESH_SECONDS (30 * 60)
 
 enum { SCREEN_DAY = 10, SCREEN_FORM_A = 20, SCREEN_FORM_B = 21, SCREEN_APPT_MENU = 30,
-       SCREEN_CONFIRM_DELETE = 31, SCREEN_SCOPE = 32, SCREEN_ALSO = 33, SCREEN_MESSAGE = 40, SCREEN_DETAILS = 41, SCREEN_HELP = 50,
+       SCREEN_CONFIRM_DELETE = 31, SCREEN_SCOPE = 32, SCREEN_ALSO = 33, SCREEN_ALERTS = 34, SCREEN_MESSAGE = 40, SCREEN_DETAILS = 41, SCREEN_HELP = 50,
        SCREEN_GOTO = 60, SCREEN_ZONE = 70 };
 enum { ROW_HEADER = 1, ROW_NEW = 2, ROW_APPT = 1000, ROW_EXT = 0x40000000 };   /* + an id */
-enum { FIELD_TITLE = 1, FIELD_TIME = 2, FIELD_DATE = 3, FIELD_NOTE = 4, FIELD_REPEAT = 5, FIELD_ENDS = 6, FIELD_DAYS = 7 };
+enum { FIELD_TITLE = 1, FIELD_TIME = 2, FIELD_DATE = 3, FIELD_NOTE = 4, FIELD_REPEAT = 5, FIELD_ENDS = 6, FIELD_DAYS = 7, FIELD_REMIND = 8 };
 enum { SCOPE_ONE = 1, SCOPE_ALL = 2 };
 enum { MENU_EDIT = 1, MENU_DELETE = 2, MENU_DETAILS = 3 };
 enum { FEEDBACK_ERROR = 6, FEEDBACK_INVALID = 8 };
@@ -64,7 +66,8 @@ static int fetch_manual;          /* started with r: say how it went */
 static time_t last_fetch;
 static char cal_path[PATH_MAX], settings_path[PATH_MAX];
 
-static struct { int monday_first, clock24, show_names, zone_asked; char zone[64]; } settings;
+static struct { int monday_first, clock24, show_names, zone_asked, default_lead, outside_alerts; char zone[64]; } settings
+    = {.default_lead = 15, .outside_alerts = 1};
 
 static long today, week_start, sel_day;   /* sel_day: the selected day, which Enter opens */
 static int day_open;            /* SCREEN_DAY is on the stack */
@@ -83,7 +86,7 @@ static uint32_t editing_id;     /* 0: the form makes a new appointment */
 static uint32_t form_screen;    /* the form now open, or 0 */
 
 typedef struct { char title[FIELD_BUFFER], time[FIELD_BUFFER], date[FIELD_BUFFER], note[FIELD_BUFFER],
-                 ends[FIELD_BUFFER], days[FIELD_BUFFER]; int repeat; } FormValues;
+                 ends[FIELD_BUFFER], days[FIELD_BUFFER]; int repeat, remind; } FormValues;
 
 static const char help_text[] =
     /* Keys to type (t, n, g...) stay lowercase; the sentences after them start with a capital. */
@@ -105,6 +108,7 @@ static const char help_text[] =
     "s: Summary of the week.\n"
     "r: Update the outside calendars now.\n"
     "z: Choose your time zone, for outside calendars' times.\n"
+    "a: Reminders: the default reminder, and reminders for outside calendars.\n"
     "d: Switch between dates and weekday names (su mo tu we th fr sa).\n"
     "m: Start weeks on monday or on sunday.\n"
     "c: Switch between 12 and 24 hour times.\n"
@@ -118,6 +122,12 @@ static const char help_text[] =
     "such as tuesday and thursday. Editing or deleting one asks whether you mean just this one or "
     "the whole series. Deleting a series asks whether to delete the ones you changed on their own "
     "too.\n\n"
+    "Reminders. Each appointment has a reminder in its form: the default, which is 15 minutes "
+    "before for one with a time and none for all day, or none, or from the time to a day before. "
+    "A reminder shows over whatever app is in front, with a sound and vibration: choose Snooze, for "
+    "5 minutes, or Dismiss. The calendar starts with the display, and reminders wake it from sleep, "
+    "but not when it is off, so leave it on or asleep. Outside calendars remind too; press a to "
+    "change that.\n\n"
     "Outside calendars. Appointments from Outlook, Google and other calendars show with the "
     "calendar's name in brackets, and count for dot 7. They are read only: press enter on one to "
     "read it, and change it in that calendar. They update when the calendar opens, every half "
@@ -155,6 +165,8 @@ static void load_settings(void) {
         else if (sscanf(line, "clock24=%d", &value) == 1) settings.clock24 = !!value;
         else if (sscanf(line, "show_names=%d", &value) == 1) settings.show_names = !!value;
         else if (sscanf(line, "zone_asked=%d", &value) == 1) settings.zone_asked = !!value;
+        else if (sscanf(line, "default_lead=%d", &value) == 1) settings.default_lead = value >= -1 && value <= 1440 ? value : 15;
+        else if (sscanf(line, "outside_alerts=%d", &value) == 1) settings.outside_alerts = !!value;
         else if (!strncmp(line, "timezone=", 9)) {
             line[strcspn(line, "\r\n")] = 0;
             size_t n = strlen(line + 9);
@@ -171,9 +183,10 @@ static void save_settings(void) {
     snprintf(tmp, sizeof tmp, "%s.tmp", settings_path);
     FILE *f = fopen(tmp, "w");
     if (!f) return;
-    fprintf(f, "monday_first=%d\nclock24=%d\nshow_names=%d\nzone_asked=%d\ntimezone=%s\n",
+    fprintf(f, "monday_first=%d\nclock24=%d\nshow_names=%d\nzone_asked=%d\ntimezone=%s\n"
+            "default_lead=%d\noutside_alerts=%d\n",
             settings.monday_first, settings.clock24, settings.show_names, settings.zone_asked,
-            settings.zone);
+            settings.zone, settings.default_lead, settings.outside_alerts);
     if (fclose(f) == 0) rename(tmp, settings_path);
     else unlink(tmp);
 }
@@ -241,11 +254,33 @@ static const char *zone_label(const char *zone) {
     return zone;
 }
 
-/* Uses the chosen zone for local time, if the display's zone database has it. */
+/* The firmware's clock keeps the time zone the user set as a fixed offset from UTC and a daylight
+ * saving switch, in /mnt/profile/userprofile/userTime.xml (<Offset>7200</Offset>, <DST>off</DST>).
+ * As a POSIX TZ, such as "LOC-2" for UTC+2, into OUT: 0, or -1 where there is no such file. */
+#define USER_TIME "/mnt/profile/userprofile/userTime.xml"
+static int firmware_zone(char *out, size_t size) {
+    FILE *f = fopen(USER_TIME, "r");
+    if (!f) return -1;
+    char text[4096];
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    const char *o = strstr(text, "<Offset>"), *d = strstr(text, "<DST>");
+    if (!o) return -1;
+    long offset = strtol(o + 8, NULL, 10);
+    if (d && (!strncmp(d + 5, "on", 2) || !strncmp(d + 5, "true", 4))) offset += 3600;
+    long west = -offset / 60;   /* POSIX counts west of UTC as positive */
+    snprintf(out, size, "LOC%s%ld:%02ld", west < 0 ? "-" : "", labs(west) / 60, labs(west) % 60);
+    return 0;
+}
+
+/* Uses the chosen zone for local time, if the display's zone database has it; otherwise the
+ * firmware clock's own offset; otherwise UTC. */
 static void apply_zone(void) {
-    char path[160];
+    char path[160], fixed[32];
     snprintf(path, sizeof path, "/usr/share/zoneinfo/%s", settings.zone);
     if (settings.zone[0] && (access(path, R_OK) == 0 || !strcmp(settings.zone, "UTC"))) setenv("TZ", settings.zone, 1);
+    else if (firmware_zone(fixed, sizeof fixed) == 0) setenv("TZ", fixed, 1);
     else unsetenv("TZ");
     tzset();
 }
@@ -402,16 +437,21 @@ static void start_fetch(int manual) {
 /* Called each turn: when the download finishes, reads the calendars again. */
 static void check_fetch(void) {
     if (!fetch_pid) return;
-    int status;
-    if (waitpid(fetch_pid, &status, WNOHANG) != fetch_pid) return;
+    int status = 0, failed;
+    if (fetch_pid < 0) {
+        failed = -1;   /* reaped with the other children: its count isn't known */
+    } else {
+        if (waitpid(fetch_pid, &status, WNOHANG) != fetch_pid) return;
+        failed = WIFEXITED(status) ? WEXITSTATUS(status) : source_count;
+    }
     fetch_pid = 0;
-    int failed = WIFEXITED(status) ? WEXITSTATUS(status) : source_count;
-    if (failed) fprintf(stderr, "braille calendar: %d outside calendar(s) did not download\n", failed);
+    if (failed > 0) fprintf(stderr, "braille calendar: %d outside calendar(s) did not download\n", failed);
     load_feeds();
     refresh_day(0);
     if (fetch_manual) {
         char text[96];
-        if (failed) snprintf(text, sizeof text, "%d of %d calendars could not be updated", failed, source_count);
+        if (failed < 0) snprintf(text, sizeof text, "Calendars updated");
+        else if (failed) snprintf(text, sizeof text, "%d of %d calendars could not be updated", failed, source_count);
         else snprintf(text, sizeof text, "Calendars updated");
         bread_app_toast(app, text, failed ? FEEDBACK_ERROR : 0, 0);
     }
@@ -528,6 +568,21 @@ static void open_day_view(long day) {
 
 /* ---------------------------------------------------------------- appointment form */
 
+/* The form's reminder choices, as Appointment.remind values. */
+static const int remind_values[] = {REMIND_DEFAULT, REMIND_NONE, 0, 5, 10, 15, 30, 60, 120, 1440};
+enum { REMIND_CHOICES = sizeof remind_values / sizeof *remind_values };
+static int remind_index(int remind) {
+    for (int i = 0; i < REMIND_CHOICES; i++) if (remind_values[i] == remind) return i;
+    return 0;
+}
+static void remind_text(int lead, char *out, size_t size) {
+    if (lead < 0) snprintf(out, size, "no reminder");
+    else if (lead == 0) snprintf(out, size, "at the time");
+    else if (lead % 1440 == 0) snprintf(out, size, "%d day%s before", lead / 1440, lead == 1440 ? "" : "s");
+    else if (lead % 60 == 0) snprintf(out, size, "%d hour%s before", lead / 60, lead == 60 ? "" : "s");
+    else snprintf(out, size, "%d minutes before", lead);
+}
+
 /* "december 5 2026": reads naturally in contracted braille, and cal_parse_date reads it back. */
 static void form_date(long day, char *out, size_t size) {
     CivilDate c = cal_civil_from_days(day);
@@ -559,6 +614,12 @@ static void open_form(uint32_t id, const FormValues *values) {
                          (size_t)values->repeat);
     bread_app_add_text(app, form_screen, FIELD_DAYS,
                        "Days, for every week on chosen days: such as tuesday and thursday", values->days, 0);
+    static const char *const reminds[] = {
+        "Default: 15 minutes before for a timed one, none for all day", "No reminder", "At the time",
+        "5 minutes before", "10 minutes before", "15 minutes before", "30 minutes before",
+        "1 hour before", "2 hours before", "1 day before"};
+    bread_app_add_choice(app, form_screen, FIELD_REMIND, "Reminder", reminds, REMIND_CHOICES,
+                         (size_t)values->remind);
     bread_app_add_text(app, form_screen, FIELD_ENDS,
                        "Ends, if it repeats: blank for never, a date such as december 31, or a number of times such as 10",
                        values->ends, 0);
@@ -582,6 +643,7 @@ static void open_edit_form(uint32_t id) {
     form_date(a->day, v.date, sizeof v.date);
     snprintf(v.note, sizeof v.note, "%s", a->note);
     v.repeat = a->repeat;
+    v.remind = remind_index(a->remind);
     size_t used = 0;
     for (int k = 0; k < 7; k++) {
         int i = (k + 1) % 7;   /* monday first */
@@ -606,6 +668,7 @@ static void open_edit_one(uint32_t series, long day) {
     if (a->minute != ALL_DAY) cal_format_time(a->minute, settings.clock24, v.time, sizeof v.time);
     form_date(day, v.date, sizeof v.date);
     snprintf(v.note, sizeof v.note, "%s", a->note);
+    v.remind = remind_index(a->remind);
     open_form(0, &v);
     split_series = series;
     split_day = day;
@@ -623,6 +686,8 @@ static void form_answered(uint32_t screen) {
     read_field(screen, FIELD_NOTE, v.note);
     read_field(screen, FIELD_ENDS, v.ends);
     read_field(screen, FIELD_DAYS, v.days);
+    v.remind = bread_app_choice_value(app, screen, FIELD_REMIND);
+    if (v.remind < 0 || v.remind >= REMIND_CHOICES) v.remind = 0;
     v.repeat = bread_app_choice_value(app, screen, FIELD_REPEAT);
     if (v.repeat < 0 || v.repeat >= REPEAT_KINDS) v.repeat = REPEAT_NEVER;
     form_screen = 0;
@@ -674,6 +739,8 @@ static void form_answered(uint32_t screen) {
         return;
     }
     cal_set_repeat(&cal, id, v.repeat, days, until, count);
+    Appointment *saved = cal_find(&cal, id);
+    if (saved) saved->remind = remind_values[v.remind];
     if (split_series) {
         cal_add_exdate(&cal, split_series, split_day);   /* the one changed, out of its series */
         Appointment *series = cal_find(&cal, split_series), *one = cal_find(&cal, id);
@@ -730,8 +797,11 @@ static void show_details(uint32_t id, long day) {
         }
         snprintf(repeats, sizeof repeats, "\nRepeats %s%s.", how, end);
     }
-    snprintf(text, sizeof text, "%s\n%s\n%s\n%s%s%s", a->title[0] ? a->title : "Untitled", date, when,
-             a->note[0] ? "Note: " : "No note", a->note, repeats);
+    char lead[48], reminder[80];
+    remind_text(cal_reminder_lead(a, settings.default_lead, 1), lead, sizeof lead);
+    snprintf(reminder, sizeof reminder, "\nReminder: %s.", lead);
+    snprintf(text, sizeof text, "%s\n%s\n%s\n%s%s%s%s", a->title[0] ? a->title : "Untitled", date, when,
+             a->note[0] ? "Note: " : "No note", a->note, repeats, reminder);
     bread_app_document(app, SCREEN_DETAILS, text);
 }
 
@@ -785,6 +855,247 @@ static void scope_answered(uint32_t scope) {
             bread_app_toast(app, "Deleted this one", 0, 0);
         }
     }
+}
+
+static void toast(const char *text);
+
+/* ---------------------------------------------------------------- reminders
+ * Shown by the firmware's notification centre, over whatever app is in front, with Snooze and
+ * Dismiss. The calendar starts with the display, so they come without opening it. To come while
+ * the display sleeps, a kernel alarm timer (CLOCK_BOOTTIME_ALARM) wakes it 2 minutes ahead, and a
+ * cpu wakelock from the power manager keeps it awake until the reminder shows. It can't wake the
+ * display from off. Each occurrence reminds once (kept in reminders-done across restarts); one
+ * missed by up to 30 minutes, the display having been off, still shows when it starts again. */
+
+#define PM_SEND "/usr/bin/dbus-send --system --print-reply --dest=com.humanware.service.powermanager "
+#define MISSED_MINUTES 30
+#define SNOOZE_MINUTES 5
+#define WAKE_LEAD_SECONDS 120
+#define HOLD_SECONDS 210
+#define DONE_MAX 512
+#define PENDING_MAX 16
+
+static char done_path[PATH_MAX];
+static struct { uint32_t key; long long at; } done[DONE_MAX];
+static int done_count;
+static Reminder snoozed[PENDING_MAX];      /* due again at their AT */
+static int snoozed_count;
+static struct { uint32_t dialog; Reminder r; } showing[PENDING_MAX];
+static int showing_count;
+static long long last_check;              /* local minutes up to which reminders were looked at */
+static int wake_fd = -1, holding;
+static char self_path[PATH_MAX];
+
+/* Local minutes now: day * 1440 + minute, in the time zone in use. */
+static long long now_minutes(int *seconds) {
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    if (seconds) *seconds = tm.tm_sec;
+    return (long long)cal_days_from_civil(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday) * 1440 +
+           tm.tm_hour * 60 + tm.tm_min;
+}
+
+/* Runs a fixed shell command in the background (the child only execs; it is waited for later). */
+static void run_background(const char *command) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+        _exit(127);
+    }
+}
+
+static void reap_children(void) {
+    pid_t pid;
+    while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
+        if (pid == fetch_pid) fetch_pid = -pid;   /* the download: check_fetch reads it */
+}
+
+static void hold_awake(int on) {
+    if (on == holding) return;
+    holding = on;
+    run_background(on ? PM_SEND "/power_manager hwcommon.powerManager.service.getWakeLock string:soon int32:1 "
+                        "string:braillecalendar && " PM_SEND "/wakelocks/cpu/braillecalendar/soon "
+                        "hwcommon.powerManager.wakelock.acquire >/dev/null 2>&1"
+                      : PM_SEND "/wakelocks/cpu/braillecalendar/soon hwcommon.powerManager.wakelock.release "
+                        ">/dev/null 2>&1");
+}
+
+static int is_done(uint32_t key, long long at) {
+    for (int i = 0; i < done_count; i++) if (done[i].key == key && done[i].at == at) return 1;
+    return 0;
+}
+
+static void save_done(void) {
+    char tmp[PATH_MAX + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", done_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    for (int i = 0; i < done_count; i++) fprintf(f, "%u %lld\n", (unsigned)done[i].key, done[i].at);
+    if (fclose(f) == 0) rename(tmp, done_path); else unlink(tmp);
+}
+
+static void mark_done(uint32_t key, long long at) {
+    if (is_done(key, at)) return;
+    long long now = now_minutes(NULL);
+    int out = 0;
+    for (int i = 0; i < done_count; i++)   /* forget ones more than 2 days old */
+        if (done[i].at > now - 2 * 1440) done[out++] = done[i];
+    done_count = out;
+    if (done_count == DONE_MAX) memmove(done, done + 1, --done_count * sizeof *done);
+    done[done_count].key = key;
+    done[done_count++].at = at;
+    save_done();
+}
+
+static void load_done(void) {
+    FILE *f = fopen(done_path, "r");
+    if (!f) return;
+    unsigned key;
+    long long at;
+    while (done_count < DONE_MAX && fscanf(f, "%u %lld", &key, &at) == 2) {
+        done[done_count].key = key;
+        done[done_count++].at = at;
+    }
+    fclose(f);
+}
+
+/* Shows reminders R (N of them) now: the display woken, a question with Snooze and Dismiss, a
+ * sound and the vibration motor. */
+static void ring(const Reminder *r, int n) {
+    if (n <= 0) return;
+    long long now = now_minutes(NULL);
+    run_background(PM_SEND "/power_manager hwcommon.powerManager.service.wakeUp >/dev/null 2>&1");
+    for (int i = 0; i < n; i++) {
+        char text[TITLE_MAX + 128];
+        cal_reminder_text(&r[i], now, settings.clock24, text, sizeof text);
+        if (r[i].source) {
+            size_t len = strlen(text);
+            snprintf(text + len, sizeof text - len, " (%s)", source_label(r[i].source));
+        }
+        fprintf(stderr, "braille calendar: reminder %u at %lld\n", (unsigned)r[i].key, r[i].at);
+        BrtSystemDialog dialog = {text, "Snooze 5 minutes", "Dismiss", NULL, NULL, 22, 1, BRT_SYSTEM_LOG};
+        uint32_t uid = 0;
+        if (bread_app_system(app, BRT_SYSTEM_QUESTION, &dialog, &uid) == 1) {
+            if (showing_count < PENDING_MAX) { showing[showing_count].dialog = uid; showing[showing_count++].r = r[i]; }
+        } else {
+            fprintf(stderr, "braille calendar: reminder dialog: %s\n", bread_app_error());
+            bread_app_toast(app, text, 22, BRT_TOAST_LOG);
+        }
+    }
+    if (self_path[0]) {
+        pid_t pid = fork();
+        if (pid == 0) { execl(self_path, self_path, "--buzz", (char *)NULL); _exit(127); }
+    }
+}
+
+/* A reminder's question answered: 1 snooze, 0 dismiss, -1 refused by the centre. */
+static void reminder_answered(uint32_t dialog, int value) {
+    for (int i = 0; i < showing_count; i++) {
+        if (showing[i].dialog != dialog) continue;
+        if (value == 1 && snoozed_count < PENDING_MAX) {
+            Reminder r = showing[i].r;
+            r.at = now_minutes(NULL) + SNOOZE_MINUTES;
+            snoozed[snoozed_count++] = r;
+            toast("Snoozed for 5 minutes");
+        }
+        memmove(&showing[i], &showing[i + 1], (size_t)(--showing_count - i) * sizeof *showing);
+        return;
+    }
+}
+
+/* Shows what is due, then returns the milliseconds until the next one (or a minute), arming the
+ * wake timer and holding the display awake shortly before it. */
+static int check_reminders(void) {
+    int seconds;
+    long long now = now_minutes(&seconds);
+    Reminder due[PENDING_MAX], ready[PENDING_MAX];
+    int nready = 0;
+    if (now > last_check) {
+        size_t n = cal_reminders_between(&view, &ext, last_check, now, settings.default_lead,
+                                         settings.outside_alerts, due, PENDING_MAX);
+        for (size_t i = 0; i < n && i < PENDING_MAX; i++) {
+            if (is_done(due[i].key, due[i].at)) continue;
+            mark_done(due[i].key, due[i].at);
+            if (nready < PENDING_MAX) ready[nready++] = due[i];
+        }
+        last_check = now;
+    }
+    for (int i = 0; i < snoozed_count;) {
+        if (snoozed[i].at <= now) {
+            if (nready < PENDING_MAX) ready[nready++] = snoozed[i];
+            memmove(&snoozed[i], &snoozed[i + 1], (size_t)(--snoozed_count - i) * sizeof *snoozed);
+        } else {
+            i++;
+        }
+    }
+    ring(ready, nready);
+
+    /* The next one: from the calendars, or a snooze. */
+    long long next = -1;
+    Reminder ahead[1];
+    if (cal_reminders_between(&view, &ext, now, now + 2 * 1440, settings.default_lead,
+                              settings.outside_alerts, ahead, 1))
+        next = ahead[0].at;
+    for (int i = 0; i < snoozed_count; i++) if (next < 0 || snoozed[i].at < next) next = snoozed[i].at;
+    long long wait_s = next < 0 ? -1 : (next - now) * 60 - seconds;
+    hold_awake(wait_s >= 0 && wait_s <= HOLD_SECONDS);
+    if (wake_fd >= 0) {
+        struct itimerspec when;
+        memset(&when, 0, sizeof when);
+        if (wait_s > WAKE_LEAD_SECONDS) when.it_value.tv_sec = (time_t)(wait_s - WAKE_LEAD_SECONDS);
+        timerfd_settime(wake_fd, 0, &when, NULL);   /* zero disarms it */
+    }
+    if (wait_s < 0 || wait_s > 60) return 60000;
+    return wait_s <= 0 ? 1000 : (int)(wait_s * 1000);
+}
+
+/* "braille-calendar --buzz": the vibration motor, "buzz buzz, rest", three times. */
+static int buzz(void) {
+    const char *motor = "/sys/class/gpio/pioB27/value";
+    for (int i = 0; i < 3; i++) {
+        static const int pattern[][2] = {{1, 350}, {0, 200}, {1, 350}, {0, 900}};
+        for (int k = 0; k < 4; k++) {
+            int fd = open(motor, O_WRONLY | O_CLOEXEC);
+            if (fd < 0) return 1;
+            if (write(fd, pattern[k][0] ? "1" : "0", 1) < 0) { close(fd); return 1; }
+            close(fd);
+            struct timespec t = {0, pattern[k][1] * 1000000L};
+            nanosleep(&t, NULL);
+        }
+    }
+    return 0;
+}
+
+/* The reminders setting: the default lead for timed appointments, and outside calendars. */
+static void open_alerts_choice(void) {
+    static const BrtRow rows[] = {
+        {1, "Default reminder: none"}, {2, "Default reminder: at the time"},
+        {3, "Default reminder: 5 minutes before"}, {4, "Default reminder: 10 minutes before"},
+        {5, "Default reminder: 15 minutes before"}, {6, "Default reminder: 30 minutes before"},
+        {7, "Default reminder: 1 hour before"}, {8, "Default reminder: 1 day before"},
+        {9, "Reminders for outside calendars: on"}, {10, "Reminders for outside calendars: off"}};
+    static const int leads[] = {-1, 0, 5, 10, 15, 30, 60, 1440};
+    size_t current = 4;
+    for (size_t i = 0; i < 8; i++) if (leads[i] == settings.default_lead) current = i;
+    bread_app_ask_choice(app, SCREEN_ALERTS, rows, 10, current);
+}
+
+static void alerts_answered(uint32_t row) {
+    static const int leads[] = {-1, 0, 5, 10, 15, 30, 60, 1440};
+    char text[96], lead[48];
+    if (row >= 1 && row <= 8) {
+        settings.default_lead = leads[row - 1];
+        remind_text(settings.default_lead, lead, sizeof lead);
+        snprintf(text, sizeof text, "Default reminder: %s", lead);
+    } else if (row == 9 || row == 10) {
+        settings.outside_alerts = row == 9;
+        snprintf(text, sizeof text, "Outside calendars: reminders %s", row == 9 ? "on" : "off");
+    } else {
+        return;
+    }
+    save_settings();
+    toast(text);
 }
 
 /* ---------------------------------------------------------------- week view */
@@ -916,6 +1227,7 @@ static void handle_week_input(const BrtInput *in) {
             break;
         case 'r': start_fetch(1); break;
         case 'z': open_zone_choice(); break;
+        case 'a': open_alerts_choice(); break;
         case 'h': case '?': bread_app_document(app, SCREEN_HELP, help_text); break;
         case ' ': break;
         default: bread_app_feedback(app, FEEDBACK_INVALID); break;
@@ -976,6 +1288,8 @@ static void handle_event(const BreadEvent *e) {
             appt_menu_answered(e->row);
         } else if (e->screen == SCREEN_SCOPE) {
             scope_answered(e->row);
+        } else if (e->screen == SCREEN_ALERTS) {
+            alerts_answered(e->row);
         } else if (e->screen == SCREEN_ALSO) {
             /* Yes: those too; No: the series only. (Exit deletes nothing.) */
             size_t also = e->value == 1 ? cal_remove_from(&cal, also_uid) : 0;
@@ -1016,6 +1330,9 @@ static void handle_event(const BreadEvent *e) {
             goto_answered();
         }
         break;
+    case BREAD_EVENT_SYSTEM:
+        reminder_answered(e->row, e->value);
+        break;
     case BREAD_EVENT_CLOSED:
         if (e->screen == SCREEN_DAY) { day_open = 0; free_day_labels(); }
         else if (e->screen == form_screen) form_screen = 0;
@@ -1046,6 +1363,7 @@ int main(int argc, char **argv) {
         return 3;
     }
     if (argc == 2 && !strcmp(argv[1], "--probe")) return bread_app_probe() ? 0 : 3;
+    if (argc == 2 && !strcmp(argv[1], "--buzz")) return buzz();
     if (argc > 2 || (argc == 2 && strcmp(argv[1], "--daemon"))) {
         fputs("usage: braille-calendar [--daemon|--probe]\n", stderr);
         return 2;
@@ -1078,6 +1396,9 @@ int main(int argc, char **argv) {
     snprintf(cal_path, sizeof cal_path, "%s/appointments.tsv", dir);
     snprintf(feeds_dir, sizeof feeds_dir, "%s/feeds", dir);
     snprintf(settings_path, sizeof settings_path, "%s/settings", dir);
+    snprintf(done_path, sizeof done_path, "%s/reminders-done", dir);
+    ssize_t self = readlink("/proc/self/exe", self_path, sizeof self_path - 1);
+    self_path[self > 0 ? self : 0] = 0;
     cal_init(&cal);
     cal_init(&ext);
     cal_init(&view);
@@ -1085,7 +1406,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "braille calendar: reading %s failed: %s\n", cal_path, strerror(errno));
     load_settings();
     apply_zone();
-    fprintf(stderr, "braille calendar: time zone %s\n", settings.zone[0] ? zone_label(settings.zone) : "not chosen (UTC)");
+    fprintf(stderr, "braille calendar: time zone %s\n", settings.zone[0] ? zone_label(settings.zone) :
+            getenv("TZ") ? getenv("TZ") : "UTC");
 
     cells = bread_app_cells();
     if (cells != 20 && cells != 40) return 4;
@@ -1103,7 +1425,8 @@ int main(int argc, char **argv) {
     log_move_keys();
     /* The outside calendars as last downloaded, at once; then a fresh download. */
     load_sources();
-    if (source_count && !settings.zone[0] && !settings.zone_asked) {
+    char fixed_zone[32];
+    if (source_count && !settings.zone[0] && !settings.zone_asked && firmware_zone(fixed_zone, sizeof fixed_zone) < 0) {
         /* Outside calendars need the time zone, which Linux here doesn't know: ask once. */
         settings.zone_asked = 1;
         save_settings();
@@ -1112,13 +1435,32 @@ int main(int argc, char **argv) {
     }
     load_feeds();
     start_fetch(0);
+    load_done();
+    last_check = now_minutes(NULL) - MISSED_MINUTES;
+    wake_fd = timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (wake_fd < 0) fprintf(stderr, "braille calendar: no wake timer: %s\n", strerror(errno));
+    int more = 0;
     while (!stopping) {
         if (bread_app_surface(app, 1, BRT_CAN_BACK | BRT_RAW_TERMINAL) < 0) break;
+        /* Wait for a key, the runtime, the wake timer or the next reminder: at most a minute, so
+         * "today" moves on at midnight, and a second while calendars download. */
+        int wait = check_reminders();
+        if (fetch_pid && wait > 1000) wait = 1000;
+        struct pollfd fds[8];
+        int timeout = -1;
+        int nfds = bread_app_poll_fds(app, fds, 6, &timeout);
+        if (nfds < 0) { fprintf(stderr, "braille calendar: %s\n", bread_app_error()); break; }
+        if (wake_fd >= 0) { fds[nfds].fd = wake_fd; fds[nfds].events = POLLIN; fds[nfds].revents = 0; nfds++; }
+        if (timeout < 0 || timeout > wait) timeout = wait;
+        if (more) timeout = 0;
+        if (poll(fds, (nfds_t)nfds, timeout) < 0 && errno != EINTR) break;
+        if (stopping) break;
+        if (wake_fd >= 0) { uint64_t fired; if (read(wake_fd, &fired, sizeof fired) < 0) {} }
+        reap_children();
         BrtInput in;
-        /* Wake at least once a minute so "today" moves on at midnight, and every second while
-         * calendars download, to notice when they finish. */
-        int ready = bread_app_poll(app, fetch_pid ? 1000 : 60000, &in);
-        if (ready < 0 || stopping) break;
+        int ready = bread_app_poll(app, 0, &in);
+        if (ready < 0) { fprintf(stderr, "braille calendar: %s\n", bread_app_error()); break; }
+        more = ready == 1;
         if (ready == 1 && in.kind != BRT_INPUT_STATE) handle_week_input(&in);
         BreadEvent e;
         while (bread_app_event(app, &e) == 1) handle_event(&e);
@@ -1136,6 +1478,7 @@ int main(int argc, char **argv) {
         if (time(NULL) - last_fetch >= REFRESH_SECONDS) start_fetch(0);
         draw_week();
     }
-    if (fetch_pid) { kill(fetch_pid, SIGTERM); waitpid(fetch_pid, NULL, 0); }
+    if (fetch_pid > 0) { kill(fetch_pid, SIGTERM); waitpid(fetch_pid, NULL, 0); }
+    hold_awake(0);
     return close_app();
 }

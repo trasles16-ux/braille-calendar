@@ -454,6 +454,7 @@ int ics_expand(const Calendar *own, Calendar *out, long from, long to) {
         if (!a->repeat) {
             if (a->day >= from && a->day <= to && cal_append(out, a->day, a->minute, a->title, a->note, 0)) {
                 out->items[out->count - 1].series = a->id;
+                out->items[out->count - 1].remind = a->remind;
                 added++;
             }
             continue;
@@ -479,6 +480,7 @@ int ics_expand(const Calendar *own, Calendar *out, long from, long to) {
                 Appointment *o = &out->items[out->count - 1];
                 o->series = a->id;
                 o->repeat = a->repeat;
+                o->remind = a->remind;
                 added++;
             }
         }

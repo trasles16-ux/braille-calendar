@@ -1,6 +1,6 @@
 package:
   name: braille-calendar
-  version: "0.6.1-1"
+  version: "0.7.0-1"
   arch: armv7-3.2
   abi: firmware
   description: A week on one 20-cell braille line; routing keys open a day to read and add appointments.
@@ -10,7 +10,8 @@ package:
   url: https://github.com/trasles16-ux/braille-calendar
   reboot-required: true
   depends:
-    - bread-app-runtime >= 0.3-5
+    # 0.3-7: bread_app_poll_fds, to wait on the reminders' wake timer too
+    - bread-app-runtime >= 0.3-7
     - bread-menuext >= 0.3-1
   targets: [braille-reader-2.6.0, nls-ereader-3.0.1, nls-ereader-3.1.0]
 
@@ -33,3 +34,5 @@ pipeline:
       name: calendar
       exec: /opt/bin/bread-app-run /opt/lib/braille-calendar/braille-calendar --daemon
       service: braille_calendar
+  # Start with the display, so reminders come without opening the calendar first.
+  - uses: boot
