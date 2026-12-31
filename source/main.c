@@ -108,7 +108,8 @@ static const char help_text[] =
     "s: Summary of the week.\n"
     "r: Update the outside calendars now.\n"
     "z: Choose your time zone, for outside calendars' times.\n"
-    "a: Reminders: the default reminder, and reminders for outside calendars.\n"
+    "a: Reminders: test a reminder's sound, the default reminder, and reminders for outside "
+    "calendars. The sound follows the display's volume.\n"
     "d: Switch between dates and weekday names (su mo tu we th fr sa).\n"
     "m: Start weeks on monday or on sunday.\n"
     "c: Switch between 12 and 24 hour times.\n"
@@ -1087,6 +1088,7 @@ static int buzz(void) {
 /* The reminders setting: the default lead for timed appointments, and outside calendars. */
 static void open_alerts_choice(void) {
     static const BrtRow rows[] = {
+        {11, "Test a reminder now: its sound and vibration, to set the volume"},
         {1, "Default reminder: none"}, {2, "Default reminder: at the time"},
         {3, "Default reminder: 5 minutes before"}, {4, "Default reminder: 10 minutes before"},
         {5, "Default reminder: 15 minutes before"}, {6, "Default reminder: 30 minutes before"},
@@ -1095,12 +1097,23 @@ static void open_alerts_choice(void) {
     static const int leads[] = {-1, 0, 5, 10, 15, 30, 60, 1440};
     size_t current = 4;
     for (size_t i = 0; i < 8; i++) if (leads[i] == settings.default_lead) current = i;
-    bread_app_ask_choice(app, SCREEN_ALERTS, rows, 10, current);
+    bread_app_ask_choice(app, SCREEN_ALERTS, rows, 11, current + 1);
 }
 
 static void alerts_answered(uint32_t row) {
     static const int leads[] = {-1, 0, 5, 10, 15, 30, 60, 1440};
     char text[96], lead[48];
+    if (row == 11) {
+        /* A sample, as a real one comes: over whatever is in front, with the sound and motor. */
+        Reminder sample;
+        memset(&sample, 0, sizeof sample);
+        sample.at = now_minutes(NULL);
+        sample.day = (long)(sample.at / 1440);
+        sample.minute = (int)(sample.at % 1440);
+        snprintf(sample.title, sizeof sample.title, "Test reminder");
+        ring(&sample, 1);
+        return;
+    }
     if (row >= 1 && row <= 8) {
         settings.default_lead = leads[row - 1];
         remind_text(settings.default_lead, lead, sizeof lead);

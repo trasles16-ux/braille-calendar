@@ -50,7 +50,7 @@ week, and the routing keys past cell 20 do nothing.
 - `s`: summary of the week (which days have appointments).
 - `r`: update the outside calendars now.
 - `z`: choose your time zone, used for the outside calendars' times.
-- `a`: reminders: the default reminder, and whether outside calendars remind.
+- `a`: reminders: test a reminder (its sound and vibration, to set the volume), the default reminder, and whether outside calendars remind.
 - `d`: dates or weekday names.
 - `m`: start weeks on Monday or on Sunday.
 - `c`: 12-hour or 24-hour times.
@@ -122,7 +122,8 @@ the default.
 
 A reminder shows over whatever app is in front, from the display's
 notification centre, with a sound and the vibration motor: choose **Snooze 5
-minutes** or **Dismiss**. Repeating appointments remind for each day, and the
+minutes** or **Dismiss**. The sound follows the display's volume: press `a` and
+choose **Test a reminder now** to hear it. Repeating appointments remind for each day, and the
 appointments from outside calendars remind too (press `a` to turn that off).
 
 The calendar starts when the display starts, so reminders come without opening
@@ -225,8 +226,8 @@ for installing a version by hand.
    display's address in place of `READER_IP`, and the file's real name:
 
 ```
-scp -O braille-calendar_0.7.1-1_armv7-3.2.ipk root@READER_IP:/tmp/
-ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.7.1-1_armv7-3.2.ipk
+scp -O braille-calendar_0.7.2-1_armv7-3.2.ipk root@READER_IP:/tmp/
+ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.7.2-1_armv7-3.2.ipk
 ssh root@READER_IP /sbin/reboot
 ```
 
@@ -241,7 +242,7 @@ If `scp` fails, copy it over SSH instead (on Windows, in Command Prompt, not
 PowerShell):
 
 ```
-ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.7.1-1_armv7-3.2.ipk
+ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.7.2-1_armv7-3.2.ipk
 ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar.ipk
 ```
 
