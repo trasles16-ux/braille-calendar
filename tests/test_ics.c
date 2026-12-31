@@ -122,21 +122,21 @@ int main(void) {
         cal_init(&own);
         cal_init(&v);
         uint32_t w = cal_add(&own, D(2026, 12, 1), 540, "Weekly", "");
-        cal_set_repeat(&own, w, REPEAT_WEEKLY, 0, 3);
+        cal_set_repeat(&own, w, REPEAT_WEEKLY, 0, 0, 3);
         uint32_t wd = cal_add(&own, D(2026, 12, 5), 480, "Weekdays", "");   /* a Saturday */
-        cal_set_repeat(&own, wd, REPEAT_WEEKDAYS, D(2026, 12, 11), 0);
+        cal_set_repeat(&own, wd, REPEAT_WEEKDAYS, 0, D(2026, 12, 11), 0);
         uint32_t f = cal_add(&own, D(2026, 12, 2), ALL_DAY, "Fortnight", "");
-        cal_set_repeat(&own, f, REPEAT_FORTNIGHTLY, D(2026, 12, 31), 0);
+        cal_set_repeat(&own, f, REPEAT_FORTNIGHTLY, 0, D(2026, 12, 31), 0);
         uint32_t md = cal_add(&own, D(2027, 1, 31), 600, "Month end", "");
-        cal_set_repeat(&own, md, REPEAT_MONTHLY_DATE, D(2027, 4, 30), 0);
+        cal_set_repeat(&own, md, REPEAT_MONTHLY_DATE, 0, D(2027, 4, 30), 0);
         uint32_t mw = cal_add(&own, D(2026, 12, 8), 600, "Second Tuesday", "");
-        cal_set_repeat(&own, mw, REPEAT_MONTHLY_WEEKDAY, D(2027, 2, 28), 0);
+        cal_set_repeat(&own, mw, REPEAT_MONTHLY_WEEKDAY, 0, D(2027, 2, 28), 0);
         uint32_t lt = cal_add(&own, D(2026, 12, 29), 600, "Last Tuesday", "");
-        cal_set_repeat(&own, lt, REPEAT_MONTHLY_WEEKDAY, 0, 3);
+        cal_set_repeat(&own, lt, REPEAT_MONTHLY_WEEKDAY, 0, 0, 3);
         uint32_t y = cal_add(&own, D(2026, 3, 15), ALL_DAY, "Yearly", "");
-        cal_set_repeat(&own, y, REPEAT_YEARLY, 0, 0);
+        cal_set_repeat(&own, y, REPEAT_YEARLY, 0, 0, 0);
         uint32_t x = cal_add(&own, D(2026, 12, 1), 900, "Skipped", "");
-        cal_set_repeat(&own, x, REPEAT_WEEKLY, 0, 3);
+        cal_set_repeat(&own, x, REPEAT_WEEKLY, 0, 0, 3);
         cal_add_exdate(&own, x, D(2026, 12, 8));
         uint32_t once = cal_add(&own, D(2026, 12, 20), 700, "Once", "");
         ics_expand(&own, &v, D(2026, 1, 1), D(2027, 12, 31));
@@ -160,13 +160,13 @@ int main(void) {
             if (!strcmp(v.items[i].title, "Once")) CHECK(v.items[i].series == once);
 
         char text[96];
-        cal_repeat_text(REPEAT_MONTHLY_WEEKDAY, D(2026, 12, 8), text, sizeof text);
+        cal_repeat_text(REPEAT_MONTHLY_WEEKDAY, 0, D(2026, 12, 8), text, sizeof text);
         CHECK(!strcmp(text, "every month on the 2nd tuesday"));
-        cal_repeat_text(REPEAT_MONTHLY_WEEKDAY, D(2026, 12, 29), text, sizeof text);
+        cal_repeat_text(REPEAT_MONTHLY_WEEKDAY, 0, D(2026, 12, 29), text, sizeof text);
         CHECK(!strcmp(text, "every month on the last tuesday"));
-        cal_repeat_text(REPEAT_MONTHLY_DATE, D(2027, 1, 31), text, sizeof text);
+        cal_repeat_text(REPEAT_MONTHLY_DATE, 0, D(2027, 1, 31), text, sizeof text);
         CHECK(!strcmp(text, "every month on the 31st"));
-        cal_repeat_text(REPEAT_MONTHLY_DATE, D(2027, 1, 12), text, sizeof text);
+        cal_repeat_text(REPEAT_MONTHLY_DATE, 0, D(2027, 1, 12), text, sizeof text);
         CHECK(!strcmp(text, "every month on the 12th"));
 
         /* Saved and read back, the repeats are the same. */
@@ -189,6 +189,67 @@ int main(void) {
         CHECK(same);
         unlink(path);
         cal_free(&own); cal_free(&v); cal_free(&back); cal_free(&v2);
+    }
+
+    /* Every week on chosen days, and changed occurrences remembered by their series. */
+    {
+        CHECK(cal_parse_days("tuesday and thursday") == ((1 << 2) | (1 << 4)));
+        CHECK(cal_parse_days("Mon, wed, fri") == ((1 << 1) | (1 << 3) | (1 << 5)));
+        CHECK(cal_parse_days("tu th") == ((1 << 2) | (1 << 4)));
+        CHECK(cal_parse_days("") == 0);
+        CHECK(cal_parse_days("tuesday and lunch") == -1);
+        CHECK(cal_parse_days("t") == -1);              /* too short: tuesday or thursday? */
+        Calendar own, v;
+        cal_init(&own);
+        cal_init(&v);
+        uint32_t tt = cal_add(&own, D(2026, 12, 1), 720, "Tue Thu", "");   /* a Tuesday */
+        cal_set_repeat(&own, tt, REPEAT_WEEKLY_DAYS, cal_parse_days("tuesday and thursday"), 0, 5);
+        uint32_t fri = cal_add(&own, D(2026, 12, 1), 600, "Fridays", "");  /* a Tuesday: starts on Friday */
+        cal_set_repeat(&own, fri, REPEAT_WEEKLY_DAYS, cal_parse_days("friday"), D(2026, 12, 18), 0);
+        ics_expand(&own, &v, D(2026, 1, 1), D(2027, 12, 31));
+        CHECK(total(&v, "Tue Thu") == 5 && has(&v, D(2026, 12, 1), 720, "Tue Thu") &&
+              has(&v, D(2026, 12, 3), 720, "Tue Thu") && has(&v, D(2026, 12, 15), 720, "Tue Thu") &&
+              !has(&v, D(2026, 12, 17), -2, "Tue Thu"));
+        CHECK(total(&v, "Fridays") == 3 && !has(&v, D(2026, 12, 1), -2, "Fridays") &&
+              has(&v, D(2026, 12, 4), 600, "Fridays") && has(&v, D(2026, 12, 18), 600, "Fridays"));
+        char text[96];
+        cal_repeat_text(REPEAT_WEEKLY_DAYS, cal_parse_days("thu tue"), D(2026, 12, 1), text, sizeof text);
+        CHECK(!strcmp(text, "every week on tuesday and thursday"));
+        cal_repeat_text(REPEAT_WEEKLY_DAYS, cal_parse_days("sun mon fri"), D(2026, 12, 1), text, sizeof text);
+        CHECK(!strcmp(text, "every week on monday, friday and sunday"));
+
+        /* One occurrence changed on its own: it remembers its series, also once saved and read back. */
+        Appointment *series = cal_find(&own, tt);
+        CHECK(series && series->uid != 0);
+        uint32_t uid = series->uid;
+        uint32_t changed = cal_add(&own, D(2026, 12, 8), 780, "Tue Thu moved", "");
+        cal_find(&own, changed)->from = uid;
+        cal_add_exdate(&own, tt, D(2026, 12, 8));
+        CHECK(cal_count_from(&own, uid) == 1);
+        char path[] = "/tmp/braille-calendar-days-XXXXXX";
+        int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        close(fd);
+        CHECK(cal_save(&own, path) == 0);
+        Calendar back;
+        cal_init(&back);
+        CHECK(cal_load(&back, path) == 0 && back.count == own.count);
+        uint32_t back_uid = 0;
+        for (size_t i = 0; i < back.count; i++) {
+            if (!strcmp(back.items[i].title, "Tue Thu")) {
+                back_uid = back.items[i].uid;
+                CHECK(back.items[i].repeat == REPEAT_WEEKLY_DAYS && back.items[i].days == ((1 << 2) | (1 << 4)) &&
+                      back.items[i].count == 5 && back.items[i].nex == 1);
+            }
+        }
+        CHECK(back_uid == uid && cal_count_from(&back, uid) == 1);
+        CHECK(cal_remove_from(&back, uid) == 1 && cal_count_from(&back, uid) == 0 && back.count == own.count - 1);
+        /* A new series gets a uid no other appointment uses. */
+        uint32_t other = cal_add(&back, D(2027, 1, 1), 0, "Other", "");
+        cal_set_repeat(&back, other, REPEAT_YEARLY, 0, 0, 0);
+        CHECK(cal_find(&back, other)->uid > uid);
+        unlink(path);
+        cal_free(&own); cal_free(&v); cal_free(&back);
     }
 
     /* A real published calendar, if a path is given (prints counts only, nothing private). */

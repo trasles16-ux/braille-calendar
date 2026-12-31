@@ -413,10 +413,13 @@ uint32_t cal_append(Calendar *cal, long day, int minute, const char *title, cons
 
 void cal_sort(Calendar *cal) { sort(cal); }
 
-int cal_set_repeat(Calendar *cal, uint32_t id, int repeat, long until, int count) {
+int cal_set_repeat(Calendar *cal, uint32_t id, int repeat, int days, long until, int count) {
     Appointment *a = cal_find(cal, id);
     if (!a) return -1;
     a->repeat = (uint8_t)(repeat > 0 && repeat < REPEAT_KINDS ? repeat : REPEAT_NEVER);
+    a->days = a->repeat == REPEAT_WEEKLY_DAYS ? (uint8_t)(days & 0x7F) : 0;
+    if (a->repeat == REPEAT_WEEKLY_DAYS && !a->days) a->repeat = REPEAT_WEEKLY;
+    if (a->repeat && !a->uid) a->uid = cal_new_uid(cal);
     a->until = a->repeat ? until : 0;
     a->count = a->repeat && !until ? count : 0;
     if (!a->repeat) a->nex = 0;
@@ -445,8 +448,30 @@ static int nth_in_month(long day) {
     return nth;
 }
 
-void cal_repeat_text(int repeat, long day, char *out, size_t size) {
+/* "tuesday and thursday", "monday, wednesday and friday" */
+static void days_text(int days, char *out, size_t size) {
+    int n = 0, total = 0;
+    for (int i = 0; i < 7; i++) total += (days >> i) & 1;
+    size_t len = 0;
+    out[0] = 0;
+    for (int k = 0; k < 7; k++) {
+        int i = (k + 1) % 7;   /* monday first, sunday last */
+        if (!((days >> i) & 1)) continue;
+        n++;
+        const char *sep = n == 1 ? "" : n == total ? " and " : ", ";
+        int w = snprintf(out + len, size - len, "%s%s", sep, cal_weekday_names[i]);
+        if (w > 0 && (size_t)w < size - len) len += (size_t)w;
+    }
+}
+
+void cal_repeat_text(int repeat, int days, long day, char *out, size_t size) {
     CivilDate c = cal_civil_from_days(day);
+    if (repeat == REPEAT_WEEKLY_DAYS) {
+        char list[96];
+        days_text(days, list, sizeof list);
+        snprintf(out, size, "every week on %s", list);
+        return;
+    }
     switch (repeat) {
     case REPEAT_DAILY: snprintf(out, size, "every day"); break;
     case REPEAT_WEEKDAYS: snprintf(out, size, "every weekday"); break;
@@ -462,9 +487,20 @@ void cal_repeat_text(int repeat, long day, char *out, size_t size) {
     }
 }
 
-void cal_repeat_rule(int repeat, long day, char *out, size_t size) {
+void cal_repeat_rule(int repeat, int days, long day, char *out, size_t size) {
     static const char *const codes[7] = {"SU", "MO", "TU", "WE", "TH", "FR", "SA"};
     int nth = nth_in_month(day);
+    if (repeat == REPEAT_WEEKLY_DAYS) {
+        size_t len = (size_t)snprintf(out, size, "FREQ=WEEKLY;BYDAY=");
+        int first = 1;
+        for (int i = 0; i < 7 && len < size; i++)
+            if ((days >> i) & 1) {
+                int w = snprintf(out + len, size - len, "%s%s", first ? "" : ",", codes[i]);
+                if (w > 0) len += (size_t)w;
+                first = 0;
+            }
+        return;
+    }
     switch (repeat) {
     case REPEAT_DAILY: snprintf(out, size, "FREQ=DAILY"); break;
     case REPEAT_WEEKDAYS: snprintf(out, size, "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"); break;
@@ -535,8 +571,8 @@ int cal_load(Calendar *cal, const char *path) {
             while ((c = fgetc(f)) != EOF && c != '\n') {}
         }
         line[strcspn(line, "\r\n")] = 0;
-        char *field[7] = {line, NULL, NULL, NULL, NULL, NULL, NULL};
-        for (int i = 1; i < 7; i++) {
+        char *field[9] = {line, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+        for (int i = 1; i < 9; i++) {
             char *tab = field[i - 1] ? strchr(field[i - 1], '\t') : NULL;
             if (!tab) break;
             *tab = 0;
@@ -561,7 +597,12 @@ int cal_load(Calendar *cal, const char *path) {
         if (field[4]) {
             int kind = atoi(field[4]);
             if (kind > 0 && kind < REPEAT_KINDS) a->repeat = (uint8_t)kind;
+            const char *colon = strchr(field[4], ':');
+            if (colon) a->days = (uint8_t)(atoi(colon + 1) & 0x7F);
+            if (a->repeat == REPEAT_WEEKLY_DAYS && !a->days) a->repeat = REPEAT_WEEKLY;
         }
+        if (field[7]) a->uid = (uint32_t)strtoul(field[7], NULL, 10);
+        if (field[8]) a->from = (uint32_t)strtoul(field[8], NULL, 10);
         if (a->repeat && field[5]) {
             if (sscanf(field[5], "until:%4d-%2d-%2d", &y, &m, &d) == 3 && m >= 1 && m <= 12 && d >= 1 &&
                 d <= cal_days_in_month(y, m))
@@ -599,8 +640,9 @@ int cal_save(const Calendar *cal, const char *path) {
         if (a->minute == ALL_DAY) strcpy(when, "-");
         else snprintf(when, sizeof when, "%02d:%02d", a->minute / 60, a->minute % 60);
         fprintf(f, "%04d-%02d-%02d\t%s\t%s\t%s", c.year, c.month, c.day, when, a->title, a->note);
-        if (a->repeat) {
-            fprintf(f, "\t%d\t", a->repeat);
+        if (a->repeat || a->from) {
+            if (a->repeat == REPEAT_WEEKLY_DAYS) fprintf(f, "\t%d:%d\t", a->repeat, a->days);
+            else fprintf(f, "\t%d\t", a->repeat);
             if (a->until) {
                 CivilDate u = cal_civil_from_days(a->until);
                 fprintf(f, "until:%04d-%02d-%02d", u.year, u.month, u.day);
@@ -612,6 +654,7 @@ int cal_save(const Calendar *cal, const char *path) {
                 CivilDate x = cal_civil_from_days(a->ex[k]);
                 fprintf(f, "%s%04d-%02d-%02d", k ? "," : "", x.year, x.month, x.day);
             }
+            fprintf(f, "\t%u\t%u", (unsigned)a->uid, (unsigned)a->from);
         }
         fputc('\n', f);
     }
@@ -675,4 +718,54 @@ int cal_parse_relative(const char *text, long from, long *days) {
     char s[64];
     trim_lower(text, s, sizeof s);
     return parse_relative(s, from, days) ? 0 : -1;
+}
+
+int cal_parse_days(const char *text) {
+    int days = 0;
+    const char *p = text;
+    while (*p) {
+        while (*p && !isalpha((unsigned char)*p)) p++;
+        if (!*p) break;
+        char word[16];
+        size_t n = 0;
+        while (isalpha((unsigned char)*p)) {
+            if (n + 1 < sizeof word) word[n++] = (char)tolower((unsigned char)*p);
+            p++;
+        }
+        word[n] = 0;
+        if (!strcmp(word, "and")) continue;
+        int found = -1;
+        for (int i = 0; i < 7 && found < 0; i++)
+            if (n >= 2 && !strncmp(cal_weekday_names[i], word, n)) found = i;
+        if (found < 0) return -1;
+        days |= 1 << found;
+    }
+    return days;
+}
+
+uint32_t cal_new_uid(const Calendar *cal) {
+    uint32_t top = 0;
+    for (size_t i = 0; i < cal->count; i++) {
+        if (cal->items[i].uid > top) top = cal->items[i].uid;
+        if (cal->items[i].from > top) top = cal->items[i].from;
+    }
+    return top + 1;
+}
+
+size_t cal_count_from(const Calendar *cal, uint32_t uid) {
+    size_t n = 0;
+    if (uid) for (size_t i = 0; i < cal->count; i++) n += cal->items[i].from == uid;
+    return n;
+}
+
+size_t cal_remove_from(Calendar *cal, uint32_t uid) {
+    size_t n = 0, out = 0;
+    if (!uid) return 0;
+    for (size_t i = 0; i < cal->count; i++) {
+        if (cal->items[i].from == uid) { n++; continue; }
+        if (out != i) cal->items[out] = cal->items[i];
+        out++;
+    }
+    cal->count = out;
+    return n;
 }

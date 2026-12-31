@@ -54,19 +54,26 @@ typedef struct {
     /* Repeating (your own): REPEAT is a REPEAT_* kind, from DAY; it ends on UNTIL (0: never) or
      * after COUNT times (0: no limit). EX: days left out (one deleted or changed on its own). */
     uint8_t repeat;
+    uint8_t days;              /* REPEAT_WEEKLY_DAYS: the weekdays, bit 0 Sunday .. bit 6 Saturday */
     long until;
     int count;
     uint8_t nex;
     long ex[48];
     uint32_t series;           /* in a list of occurrences: the id of the appointment it is of */
+    /* Saved: UID names a repeating appointment for good (ids change each run); FROM is the UID of
+     * the series an appointment was changed out of on its own, or 0. */
+    uint32_t uid, from;
 } Appointment;
 
 enum { REPEAT_NEVER, REPEAT_DAILY, REPEAT_WEEKDAYS, REPEAT_WEEKLY, REPEAT_FORTNIGHTLY,
-       REPEAT_MONTHLY_DATE, REPEAT_MONTHLY_WEEKDAY, REPEAT_YEARLY, REPEAT_KINDS };
+       REPEAT_MONTHLY_DATE, REPEAT_MONTHLY_WEEKDAY, REPEAT_YEARLY, REPEAT_WEEKLY_DAYS, REPEAT_KINDS };
 /* "every week", "every month on the 2nd tuesday"... for DAY (the series' first). */
-void cal_repeat_text(int repeat, long day, char *out, size_t size);
+void cal_repeat_text(int repeat, int days, long day, char *out, size_t size);
 /* The iCalendar RRULE for a kind from DAY, such as "FREQ=MONTHLY;BYDAY=2TU"; "" for REPEAT_NEVER. */
-void cal_repeat_rule(int repeat, long day, char *out, size_t size);
+void cal_repeat_rule(int repeat, int days, long day, char *out, size_t size);
+/* Weekday names in TEXT ("tuesday and thursday", "mon wed fri", "tu, th") as a DAYS mask; 0 if none,
+ * -1 if a word is neither a weekday nor "and". */
+int cal_parse_days(const char *text);
 
 typedef struct {
     Appointment *items;
@@ -86,7 +93,13 @@ uint32_t cal_add(Calendar *, long day, int minute, const char *title, const char
 int cal_update(Calendar *, uint32_t id, long day, int minute, const char *title, const char *note);
 int cal_remove(Calendar *, uint32_t id);
 /* Sets how an appointment repeats. 0, or -1 if ID is unknown. */
-int cal_set_repeat(Calendar *, uint32_t id, int repeat, long until, int count);
+int cal_set_repeat(Calendar *, uint32_t id, int repeat, int days, long until, int count);
+/* A UID for a new series, unused in CAL. */
+uint32_t cal_new_uid(const Calendar *);
+/* How many of CAL's appointments were changed out of the series with UID on their own. */
+size_t cal_count_from(const Calendar *, uint32_t uid);
+/* Removes those, returning how many. */
+size_t cal_remove_from(Calendar *, uint32_t uid);
 /* Leaves DAY out of a repeating appointment. 0, or -1 (unknown, or too many left out). */
 int cal_add_exdate(Calendar *, uint32_t id, long day);
 /* Adds without sorting, for many at once (cal_sort after). The new id, or 0. */

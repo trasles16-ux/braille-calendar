@@ -460,10 +460,11 @@ int ics_expand(const Calendar *own, Calendar *out, long from, long to) {
         }
         char text[64];
         Rule r;
-        cal_repeat_rule(a->repeat, a->day, text, sizeof text);
+        cal_repeat_rule(a->repeat, a->days, a->day, text, sizeof text);
         parse_rule(text, &r);
         /* "Every weekday" from a Saturday starts on the Monday; the other kinds start on DAY. */
-        int start_counts = rule_matches(&r, a->day, a->day) || a->repeat != REPEAT_WEEKDAYS;
+        int start_counts = rule_matches(&r, a->day, a->day) ||
+                           (a->repeat != REPEAT_WEEKDAYS && a->repeat != REPEAT_WEEKLY_DAYS);
         int count = 0;
         long d = a->day;
         for (long iter = 0; iter < MAX_ITER && d <= to; iter++, d++) {

@@ -40,10 +40,10 @@
 #define REFRESH_SECONDS (30 * 60)
 
 enum { SCREEN_DAY = 10, SCREEN_FORM_A = 20, SCREEN_FORM_B = 21, SCREEN_APPT_MENU = 30,
-       SCREEN_CONFIRM_DELETE = 31, SCREEN_SCOPE = 32, SCREEN_MESSAGE = 40, SCREEN_DETAILS = 41, SCREEN_HELP = 50,
+       SCREEN_CONFIRM_DELETE = 31, SCREEN_SCOPE = 32, SCREEN_ALSO = 33, SCREEN_MESSAGE = 40, SCREEN_DETAILS = 41, SCREEN_HELP = 50,
        SCREEN_GOTO = 60, SCREEN_ZONE = 70 };
 enum { ROW_HEADER = 1, ROW_NEW = 2, ROW_APPT = 1000, ROW_EXT = 0x40000000 };   /* + an id */
-enum { FIELD_TITLE = 1, FIELD_TIME = 2, FIELD_DATE = 3, FIELD_NOTE = 4, FIELD_REPEAT = 5, FIELD_ENDS = 6 };
+enum { FIELD_TITLE = 1, FIELD_TIME = 2, FIELD_DATE = 3, FIELD_NOTE = 4, FIELD_REPEAT = 5, FIELD_ENDS = 6, FIELD_DAYS = 7 };
 enum { SCOPE_ONE = 1, SCOPE_ALL = 2 };
 enum { MENU_EDIT = 1, MENU_DELETE = 2, MENU_DETAILS = 3 };
 enum { FEEDBACK_ERROR = 6, FEEDBACK_INVALID = 8 };
@@ -78,11 +78,12 @@ static long menu_day;
 static int menu_repeating, menu_action;   /* menu_action: MENU_EDIT or MENU_DELETE awaiting a scope */
 static uint32_t split_series;  /* the form changes one occurrence of this series: */
 static long split_day;         /* this day, left out of it when the form is saved */
+static uint32_t also_uid;      /* deleting a series: its uid, while asking about the ones changed */
 static uint32_t editing_id;     /* 0: the form makes a new appointment */
 static uint32_t form_screen;    /* the form now open, or 0 */
 
 typedef struct { char title[FIELD_BUFFER], time[FIELD_BUFFER], date[FIELD_BUFFER], note[FIELD_BUFFER],
-                 ends[FIELD_BUFFER]; int repeat; } FormValues;
+                 ends[FIELD_BUFFER], days[FIELD_BUFFER]; int repeat; } FormValues;
 
 static const char help_text[] =
     /* Keys to type (t, n, g...) stay lowercase; the sentences after them start with a capital. */
@@ -113,8 +114,10 @@ static const char help_text[] =
     "on new appointment to add one. Press enter or the menu key on an appointment to edit it, "
     "delete it or read its details. Exit returns to the week.\n"
     "Repeating appointments. In the form, choose how it repeats, and when it ends: leave Ends blank "
-    "for never, or type a date or a number of times. Editing or deleting one asks whether you mean "
-    "just this one or the whole series.\n\n"
+    "for never, or type a date or a number of times. For every week on chosen days, type the days, "
+    "such as tuesday and thursday. Editing or deleting one asks whether you mean just this one or "
+    "the whole series. Deleting a series asks whether to delete the ones you changed on their own "
+    "too.\n\n"
     "Outside calendars. Appointments from Outlook, Google and other calendars show with the "
     "calendar's name in brackets, and count for dot 7. They are read only: press enter on one to "
     "read it, and change it in that calendar. They update when the calendar opens, every half "
@@ -551,9 +554,11 @@ static void open_form(uint32_t id, const FormValues *values) {
     static const char *const repeats[REPEAT_KINDS] = {
         "Never", "Every day", "Every weekday, Monday to Friday", "Every week", "Every 2 weeks",
         "Every month on the same date", "Every month on the same weekday, such as the 2nd Tuesday",
-        "Every year"};
+        "Every year", "Every week on chosen days"};
     bread_app_add_choice(app, form_screen, FIELD_REPEAT, "Repeat", repeats, REPEAT_KINDS,
                          (size_t)values->repeat);
+    bread_app_add_text(app, form_screen, FIELD_DAYS,
+                       "Days, for every week on chosen days: such as tuesday and thursday", values->days, 0);
     bread_app_add_text(app, form_screen, FIELD_ENDS,
                        "Ends, if it repeats: blank for never, a date such as december 31, or a number of times such as 10",
                        values->ends, 0);
@@ -577,6 +582,13 @@ static void open_edit_form(uint32_t id) {
     form_date(a->day, v.date, sizeof v.date);
     snprintf(v.note, sizeof v.note, "%s", a->note);
     v.repeat = a->repeat;
+    size_t used = 0;
+    for (int k = 0; k < 7; k++) {
+        int i = (k + 1) % 7;   /* monday first */
+        if (a->repeat != REPEAT_WEEKLY_DAYS || !((a->days >> i) & 1)) continue;
+        int w = snprintf(v.days + used, sizeof v.days - used, "%s%s", used ? " " : "", cal_weekday_names[i]);
+        if (w > 0) used += (size_t)w;
+    }
     if (a->until) form_date(a->until, v.ends, sizeof v.ends);
     else if (a->count) snprintf(v.ends, sizeof v.ends, "%d", a->count);
     split_series = 0;
@@ -610,6 +622,7 @@ static void form_answered(uint32_t screen) {
     read_field(screen, FIELD_DATE, v.date);
     read_field(screen, FIELD_NOTE, v.note);
     read_field(screen, FIELD_ENDS, v.ends);
+    read_field(screen, FIELD_DAYS, v.days);
     v.repeat = bread_app_choice_value(app, screen, FIELD_REPEAT);
     if (v.repeat < 0 || v.repeat >= REPEAT_KINDS) v.repeat = REPEAT_NEVER;
     form_screen = 0;
@@ -625,7 +638,11 @@ static void form_answered(uint32_t screen) {
         problem = "Date not understood. Try december 25, tomorrow, friday or 12/25/2026.";
     /* Ends: blank, a number of times, or a date no earlier than the first. */
     long until = 0;
-    int count = 0;
+    int count = 0, days = 0;
+    if (!problem && v.repeat == REPEAT_WEEKLY_DAYS) {
+        days = cal_parse_days(v.days);
+        if (days <= 0) problem = "Type the days in Days, such as tuesday and thursday.";
+    }
     if (!problem && v.repeat) {
         const char *e = v.ends;
         while (*e == ' ') e++;
@@ -656,9 +673,14 @@ static void form_answered(uint32_t screen) {
         bread_app_message(app, SCREEN_MESSAGE, "Out of memory.", 0, FEEDBACK_ERROR);
         return;
     }
-    cal_set_repeat(&cal, id, v.repeat, until, count);
+    cal_set_repeat(&cal, id, v.repeat, days, until, count);
     if (split_series) {
         cal_add_exdate(&cal, split_series, split_day);   /* the one changed, out of its series */
+        Appointment *series = cal_find(&cal, split_series), *one = cal_find(&cal, id);
+        if (series && one) {
+            if (!series->uid) series->uid = cal_new_uid(&cal);
+            one->from = series->uid;                     /* remembered, for deleting the series */
+        }
         split_series = 0;
     }
     if (save_calendar() < 0) return;
@@ -698,7 +720,7 @@ static void show_details(uint32_t id, long day) {
     char repeats[160] = "";
     if (a->repeat) {
         char how[96], end[80] = "";
-        cal_repeat_text(a->repeat, a->day, how, sizeof how);
+        cal_repeat_text(a->repeat, a->days, a->day, how, sizeof how);
         if (a->until) {
             char u[64];
             cal_format_date_long(a->until, u, sizeof u);
@@ -954,8 +976,26 @@ static void handle_event(const BreadEvent *e) {
             appt_menu_answered(e->row);
         } else if (e->screen == SCREEN_SCOPE) {
             scope_answered(e->row);
-        } else if (e->screen == SCREEN_CONFIRM_DELETE && e->value == 1) {
+        } else if (e->screen == SCREEN_ALSO) {
+            /* Yes: those too; No: the series only. (Exit deletes nothing.) */
+            size_t also = e->value == 1 ? cal_remove_from(&cal, also_uid) : 0;
             if (cal_remove(&cal, menu_series) == 0 && save_calendar() == 0) {
+                refresh_day(0);
+                char text[64];
+                if (also) snprintf(text, sizeof text, "Deleted the series and %zu more", also);
+                else snprintf(text, sizeof text, "Deleted the series");
+                bread_app_toast(app, text, 0, 0);
+            }
+        } else if (e->screen == SCREEN_CONFIRM_DELETE && e->value == 1) {
+            Appointment *a = cal_find(&cal, menu_series);
+            size_t changed = a && a->repeat ? cal_count_from(&cal, a->uid) : 0;
+            if (changed) {
+                char question[96];
+                also_uid = a->uid;
+                snprintf(question, sizeof question, "Also delete the %zu you changed on %s own?", changed,
+                         changed == 1 ? "its" : "their");
+                bread_app_ask(app, SCREEN_ALSO, question, BREAD_TEXT_YES, BREAD_TEXT_NO, 0);
+            } else if (cal_remove(&cal, menu_series) == 0 && save_calendar() == 0) {
                 refresh_day(0);
                 toast("Deleted");
             }
