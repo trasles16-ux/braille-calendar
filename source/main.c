@@ -272,8 +272,12 @@ static int firmware_zone(char *out, size_t size) {
     if (!o) return -1;
     long offset = strtol(o + 8, NULL, 10);
     if (d && (!strncmp(d + 5, "on", 2) || !strncmp(d + 5, "true", 4))) offset += 3600;
-    long west = -offset / 60;   /* POSIX counts west of UTC as positive */
-    snprintf(out, size, "LOC%s%ld:%02ld", west < 0 ? "-" : "", labs(west) / 60, labs(west) % 60);
+    /* To the second: the firmware puts its own clock correction in the offset too (7117 rather
+     * than 7200 on one display), and the calendar should agree with the clock the user reads.
+     * POSIX counts west of UTC as positive. */
+    long west = -offset;
+    snprintf(out, size, "LOC%s%ld:%02ld:%02ld", west < 0 ? "-" : "", labs(west) / 3600, labs(west) / 60 % 60,
+             labs(west) % 60);
     return 0;
 }
 
