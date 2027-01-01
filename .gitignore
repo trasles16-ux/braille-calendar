@@ -5,3 +5,5 @@ out/
 /test
 installcal.cmd
 copycalendars.cmd
+zonetest.cmd
+zonetest-log.txt
