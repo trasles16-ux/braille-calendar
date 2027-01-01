@@ -7,3 +7,5 @@ installcal.cmd
 copycalendars.cmd
 zonetest.cmd
 zonetest-log.txt
+synccheck.cmd
+synccheck-log.txt
