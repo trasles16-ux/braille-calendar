@@ -86,7 +86,7 @@ Friday), every week, every 2 weeks, every month on the same date (such as the
 Friday), every year, or every week on chosen days. For chosen days, type them
 in **Days**, such as `tuesday and thursday` or `mon wed fri`. **Ends** is blank
 for never, a date such as
-`december 31`, or a number of times such as `10`.
+`december 31` or `31 december`, or a number of times such as `10`.
 
 Editing or deleting a repeating appointment asks whether you mean **just this
 one** or **the whole series**. Changing just this one makes it an appointment
@@ -187,7 +187,8 @@ Then press `r` in the calendar. The file is kept where only the system can read
 it, and run the same command again to change it. On a Mac or Linux computer, the
 same command works in Terminal.
 
-The calendar uses the time zone you set on the display's clock. If it can't
+The calendar uses the time zone you set on the display's clock, and notices
+within 10 seconds when you change it there. If it can't
 find that, it asks for your time zone the first time it finds outside
 calendars (press `z` to choose one yourself).
 
@@ -226,8 +227,8 @@ for installing a version by hand.
    display's address in place of `READER_IP`, and the file's real name:
 
 ```
-scp -O braille-calendar_0.7.2-1_armv7-3.2.ipk root@READER_IP:/tmp/
-ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.7.2-1_armv7-3.2.ipk
+scp -O braille-calendar_0.7.3-1_armv7-3.2.ipk root@READER_IP:/tmp/
+ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar_0.7.3-1_armv7-3.2.ipk
 ssh root@READER_IP /sbin/reboot
 ```
 
@@ -242,7 +243,7 @@ If `scp` fails, copy it over SSH instead (on Windows, in Command Prompt, not
 PowerShell):
 
 ```
-ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.7.2-1_armv7-3.2.ipk
+ssh root@READER_IP "cat > /tmp/braille-calendar.ipk" < braille-calendar_0.7.3-1_armv7-3.2.ipk
 ssh root@READER_IP /opt/bin/opkg install /tmp/braille-calendar.ipk
 ```
 

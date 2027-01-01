@@ -41,6 +41,13 @@ static void test_parse_date(void) {
     CHECK(cal_parse_date("2/29/2027", today, &d) < 0);
     CHECK(cal_parse_date("13/1/2026", today, &d) < 0);
     CHECK(cal_parse_date("", today, &d) < 0);
+    /* The Ends field tries a date first: day-first dates are dates, bare numbers are not. */
+    CHECK(cal_parse_date("25 december", today, &d) == 0 && d == D(2026, 12, 25));
+    CHECK(cal_parse_date("31 december 2027", today, &d) == 0 && d == D(2027, 12, 31));
+    CHECK(cal_parse_date("10", today, &d) < 0);
+    CHECK(cal_parse_date("10 times", today, &d) < 0);
+    CHECK(cal_parse_date("1", today, &d) < 0);
+    CHECK(cal_parse_date("999", today, &d) < 0);
     CHECK(cal_parse_date("12/25/2026/1", today, &d) < 0);
     /* No year: a date already past this year rolls to next year; today itself does not. */
     CHECK(cal_parse_date("1/5", today, &d) == 0 && d == D(2027, 1, 5));

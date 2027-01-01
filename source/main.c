@@ -61,7 +61,8 @@ static long win_from, win_to;      /* the days VIEW and EXT hold */
 static char source_labels[SOURCES_MAX + 1][64], source_urls[SOURCES_MAX + 1][1024];
 static int source_count;
 static char feeds_dir[PATH_MAX - 64];   /* room for "/xxxxxxxx.ics.tmp" after it */
-static pid_t fetch_pid;           /* the download running, or 0 */
+static pid_t fetch_pid;           /* the download running, or 0; minus it once reaped */
+static int fetch_status;          /* its exit status, once reaped */
 static int fetch_manual;          /* started with r: say how it went */
 static time_t last_fetch;
 static char cal_path[PATH_MAX], settings_path[PATH_MAX];
@@ -259,6 +260,7 @@ static const char *zone_label(const char *zone) {
  * saving switch, in /mnt/profile/userprofile/userTime.xml (<Offset>7200</Offset>, <DST>off</DST>).
  * As a POSIX TZ, such as "LOC-2" for UTC+2, into OUT: 0, or -1 where there is no such file. */
 #define USER_TIME "/mnt/profile/userprofile/userTime.xml"
+#define ZONE_CHECK_MS 10000   /* how often the display clock's zone is read again, as Bread Clock does */
 static int firmware_zone(char *out, size_t size) {
     FILE *f = fopen(USER_TIME, "r");
     if (!f) return -1;
@@ -277,13 +279,28 @@ static int firmware_zone(char *out, size_t size) {
 
 /* Uses the chosen zone for local time, if the display's zone database has it; otherwise the
  * firmware clock's own offset; otherwise UTC. */
-static void apply_zone(void) {
-    char path[160], fixed[32];
+static void wanted_zone(char *out, size_t size) {
+    char path[160];
     snprintf(path, sizeof path, "/usr/share/zoneinfo/%s", settings.zone);
-    if (settings.zone[0] && (access(path, R_OK) == 0 || !strcmp(settings.zone, "UTC"))) setenv("TZ", settings.zone, 1);
-    else if (firmware_zone(fixed, sizeof fixed) == 0) setenv("TZ", fixed, 1);
+    if (settings.zone[0] && (access(path, R_OK) == 0 || !strcmp(settings.zone, "UTC"))) snprintf(out, size, "%s", settings.zone);
+    else if (firmware_zone(out, size) < 0) out[0] = 0;
+}
+
+static void apply_zone(void) {
+    char zone[64];
+    wanted_zone(zone, sizeof zone);
+    if (zone[0]) setenv("TZ", zone, 1);
     else unsetenv("TZ");
     tzset();
+}
+
+/* 1 if the zone in use is no longer the one wanted: the display clock's zone or daylight saving
+ * switch changed, where no named zone is chosen with z. */
+static int zone_is_stale(void) {
+    char zone[64];
+    wanted_zone(zone, sizeof zone);
+    const char *now = getenv("TZ");
+    return strcmp(zone, now ? now : "") != 0;
 }
 
 static void open_zone_choice(void) {
@@ -439,20 +456,16 @@ static void start_fetch(int manual) {
 static void check_fetch(void) {
     if (!fetch_pid) return;
     int status = 0, failed;
-    if (fetch_pid < 0) {
-        failed = -1;   /* reaped with the other children: its count isn't known */
-    } else {
-        if (waitpid(fetch_pid, &status, WNOHANG) != fetch_pid) return;
-        failed = WIFEXITED(status) ? WEXITSTATUS(status) : source_count;
-    }
+    if (fetch_pid < 0) status = fetch_status;   /* reaped with the other children */
+    else if (waitpid(fetch_pid, &status, WNOHANG) != fetch_pid) return;
+    failed = WIFEXITED(status) ? WEXITSTATUS(status) : source_count;
     fetch_pid = 0;
     if (failed > 0) fprintf(stderr, "braille calendar: %d outside calendar(s) did not download\n", failed);
     load_feeds();
     refresh_day(0);
     if (fetch_manual) {
         char text[96];
-        if (failed < 0) snprintf(text, sizeof text, "Calendars updated");
-        else if (failed) snprintf(text, sizeof text, "%d of %d calendars could not be updated", failed, source_count);
+        if (failed) snprintf(text, sizeof text, "%d of %d calendars could not be updated", failed, source_count);
         else snprintf(text, sizeof text, "Calendars updated");
         bread_app_toast(app, text, failed ? FEEDBACK_ERROR : 0, 0);
     }
@@ -617,8 +630,12 @@ static void open_form(uint32_t id, const FormValues *values) {
                          (size_t)values->repeat);
     bread_app_add_text(app, form_screen, FIELD_DAYS,
                        "Days, for every week on chosen days: such as tuesday and thursday", values->days, 0);
-    static const char *const reminds[] = {
-        "Default: 15 minutes before for a timed one, none for all day", "No reminder", "At the time",
+    char lead[32], first[96];
+    remind_text(settings.default_lead, lead, sizeof lead);
+    if (settings.default_lead < 0) snprintf(first, sizeof first, "Default: no reminder");
+    else snprintf(first, sizeof first, "Default: %s for a timed one, none for all day", lead);
+    const char *const reminds[] = {
+        first, "No reminder", "At the time",
         "5 minutes before", "10 minutes before", "15 minutes before", "30 minutes before",
         "1 hour before", "2 hours before", "1 day before"};
     bread_app_add_choice(app, form_screen, FIELD_REMIND, "Reminder", reminds, REMIND_CHOICES,
@@ -716,14 +733,17 @@ static void form_answered(uint32_t screen) {
         while (*e == ' ') e++;
         int digits = *e != 0;
         for (const char *q = e; *q && *q != ' '; q++) digits &= *q >= '0' && *q <= '9';
+        /* A date first, so "25 december" is a date, not 25 times; a lone number
+         * such as 10 or "10 times" isn't a date, so it becomes a count. */
         if (!*e) {
+        } else if (cal_parse_date(e, today, &until) == 0) {
+            if (until < day) problem = "The end date is before the first one.";
         } else if (digits) {
+            until = 0;
             count = atoi(e);
             if (count < 1 || count > 999) problem = "The number of times should be from 1 to 999.";
-        } else if (cal_parse_date(e, today, &until) < 0) {
+        } else {
             problem = "End not understood. Leave it blank, or type a date such as december 31, or a number such as 10.";
-        } else if (until < day) {
-            problem = "The end date is before the first one.";
         }
     }
     if (problem) {
@@ -910,8 +930,9 @@ static void run_background(const char *command) {
 
 static void reap_children(void) {
     pid_t pid;
-    while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
-        if (pid == fetch_pid) fetch_pid = -pid;   /* the download: check_fetch reads it */
+    int status;
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
+        if (pid == fetch_pid) { fetch_pid = -pid; fetch_status = status; }   /* check_fetch reads it */
 }
 
 static void hold_awake(int on) {
@@ -1015,6 +1036,9 @@ static int check_reminders(void) {
     long long now = now_minutes(&seconds);
     Reminder due[PENDING_MAX], ready[PENDING_MAX];
     int nready = 0;
+    /* The clock went back (daylight saving ending, or a change of time): look again from now,
+     * the done list keeping what already showed from showing twice. */
+    if (now < last_check) last_check = now;
     if (now > last_check) {
         size_t n = cal_reminders_between(&view, &ext, last_check, now, settings.default_lead,
                                          settings.outside_alerts, due, PENDING_MAX);
@@ -1291,6 +1315,23 @@ static void draw_week(void) {
     bread_app_present(app, &frame, &extent, &occupied);
 }
 
+/* After a change of time zone: "today", the days held and the outside calendars' times follow
+ * it; reminders are looked for from the new local time, and snoozes stay as many minutes away. */
+static void zone_changed(void) {
+    long long before = now_minutes(NULL);
+    apply_zone();
+    long long after = now_minutes(NULL);
+    for (int i = 0; i < snoozed_count; i++) snoozed[i].at += after - before;
+    last_check = after;
+    fprintf(stderr, "braille calendar: time zone now %s\n", settings.zone[0] ? zone_label(settings.zone) :
+            getenv("TZ") ? getenv("TZ") : "UTC");
+    today = cal_today();
+    set_window(sel_day);
+    rebuild_view();
+    load_feeds();
+    refresh_day(0);
+}
+
 /* ---------------------------------------------------------------- events */
 
 static void handle_event(const BreadEvent *e) {
@@ -1321,8 +1362,8 @@ static void handle_event(const BreadEvent *e) {
         } else if (e->screen == SCREEN_ALERTS) {
             alerts_answered(e->row);
         } else if (e->screen == SCREEN_ALSO) {
-            /* Yes: those too; No: the series only. (Exit deletes nothing.) */
-            size_t also = e->value == 1 ? cal_remove_from(&cal, also_uid) : 0;
+            /* Delete those too, or keep them; Exit closes the choice without an answer. */
+            size_t also = e->row == 1 ? cal_remove_from(&cal, also_uid) : 0;
             if (cal_remove(&cal, menu_series) == 0 && save_calendar() == 0) {
                 refresh_day(0);
                 char text[64];
@@ -1334,11 +1375,18 @@ static void handle_event(const BreadEvent *e) {
             Appointment *a = cal_find(&cal, menu_series);
             size_t changed = a && a->repeat ? cal_count_from(&cal, a->uid) : 0;
             if (changed) {
-                char question[96];
+                char also_text[96], keep_text[96];
                 also_uid = a->uid;
-                snprintf(question, sizeof question, "Also delete the %zu you changed on %s own?", changed,
-                         changed == 1 ? "its" : "their");
-                bread_app_ask(app, SCREEN_ALSO, question, BREAD_TEXT_YES, BREAD_TEXT_NO, 0);
+                if (changed == 1) {
+                    snprintf(also_text, sizeof also_text, "Also delete the one you changed on its own");
+                    snprintf(keep_text, sizeof keep_text, "Keep the one you changed on its own");
+                } else {
+                    snprintf(also_text, sizeof also_text, "Also delete the %zu you changed on their own", changed);
+                    snprintf(keep_text, sizeof keep_text, "Keep the %zu you changed on their own", changed);
+                }
+                /* A choice, not a yes/no question: Exit there answers nothing, so nothing is deleted. */
+                const BrtRow also_rows[] = {{1, also_text}, {2, keep_text}};
+                bread_app_ask_choice(app, SCREEN_ALSO, also_rows, 2, 0);
             } else if (cal_remove(&cal, menu_series) == 0 && save_calendar() == 0) {
                 refresh_day(0);
                 toast("Deleted");
@@ -1347,12 +1395,7 @@ static void handle_event(const BreadEvent *e) {
             snprintf(settings.zone, sizeof settings.zone, "%s", zones[e->row - 1].zone);
             settings.zone_asked = 1;
             save_settings();
-            apply_zone();
-            today = cal_today();
-            set_window(sel_day);
-            rebuild_view();
-            load_feeds();
-            refresh_day(0);
+            zone_changed();
             char text[96];
             snprintf(text, sizeof text, "Time zone: %s", zones[e->row - 1].label);
             toast(text);
@@ -1475,6 +1518,7 @@ int main(int argc, char **argv) {
         /* Wait for a key, the runtime, the wake timer or the next reminder: at most a minute, so
          * "today" moves on at midnight, and a second while calendars download. */
         int wait = check_reminders();
+        if (wait > ZONE_CHECK_MS) wait = ZONE_CHECK_MS;
         if (fetch_pid && wait > 1000) wait = 1000;
         struct pollfd fds[8];
         int timeout = -1;
@@ -1495,6 +1539,11 @@ int main(int argc, char **argv) {
         BreadEvent e;
         while (bread_app_event(app, &e) == 1) handle_event(&e);
         check_fetch();
+        static time_t zone_checked;
+        if (time(NULL) - zone_checked >= ZONE_CHECK_MS / 1000) {
+            zone_checked = time(NULL);
+            if (zone_is_stale()) zone_changed();
+        }
         long now = cal_today();
         if (now != today) {
             int was_today = sel_day == today;   /* the selection follows today past midnight */
