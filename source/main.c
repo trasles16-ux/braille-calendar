@@ -898,7 +898,7 @@ static void toast(const char *text);
 #define MISSED_MINUTES 30
 #define SNOOZE_MINUTES 5
 #define WAKE_LEAD_SECONDS 120
-#define HOLD_SECONDS 210
+#define HOLD_SECONDS 210    /* more than WAKE_LEAD_SECONDS and the minute the wake time is rounded down by */
 #define DONE_MAX 512
 #define PENDING_MAX 16
 
@@ -1081,7 +1081,14 @@ static int check_reminders(void) {
     if (wake_fd >= 0) {
         struct itimerspec when;
         memset(&when, 0, sizeof when);
-        if (wait_s > WAKE_LEAD_SECONDS) when.it_value.tv_sec = (time_t)(wait_s - WAKE_LEAD_SECONDS);
+        if (wait_s > WAKE_LEAD_SECONDS) {
+            /* The clock chip that wakes the display keeps whole minutes, so wake on one: a time
+             * partway through a minute woke it early, and it slept again before the reminder.
+             * Down to the minute is up to 59 s earlier, still inside HOLD_SECONDS. */
+            time_t t = time(NULL), wake = t + (time_t)(wait_s - WAKE_LEAD_SECONDS);
+            wake -= wake % 60;
+            if (wake > t) when.it_value.tv_sec = wake - t;
+        }
         static long long armed_for = -2;
         if (timerfd_settime(wake_fd, 0, &when, NULL) < 0)   /* zero disarms it */
             fprintf(stderr, "braille calendar: wake timer: %s\n", strerror(errno));
